@@ -21,27 +21,48 @@ import {
   submitAndPoll,
 } from "@kyroos/sdk";
 
-export function loadKeeperKeypair(): Keypair | null {
-  let secret = process.env.KEEPER_SECRET?.trim() ?? "";
-  if (!secret) {
-    for (const candidate of [resolve(process.cwd(), ".env"), resolve(process.cwd(), "../../.env")]) {
-      if (!existsSync(candidate)) continue;
-      for (const line of readFileSync(candidate, "utf8").split(/\r?\n/)) {
-        const m = /^KEEPER_SECRET=(.+)$/.exec(line.trim());
-        if (m?.[1]?.trim()) {
-          secret = m[1].trim();
-          break;
+export function loadKeypairByEnvNames(envNames: string[]): Keypair | null {
+  for (const name of envNames) {
+    let secret = process.env[name]?.trim() ?? "";
+    if (!secret) {
+      for (const candidate of [resolve(process.cwd(), ".env"), resolve(process.cwd(), "../../.env")]) {
+        if (!existsSync(candidate)) continue;
+        for (const line of readFileSync(candidate, "utf8").split(/\r?\n/)) {
+          const m = new RegExp(`^${name}=(.+)$`).exec(line.trim());
+          if (m?.[1]?.trim()) {
+            secret = m[1].trim().replace(/^["']|["']$/g, "");
+            break;
+          }
         }
+        if (secret) break;
       }
-      if (secret) break;
+    }
+    if (secret) {
+      try {
+        return Keypair.fromSecret(secret);
+      } catch {
+        // try next var
+      }
     }
   }
-  if (!secret) return null;
-  try {
-    return Keypair.fromSecret(secret);
-  } catch {
-    return null;
-  }
+  return null;
+}
+
+export function loadKeeperKeypair(): Keypair | null {
+  return loadKeypairByEnvNames(["KEEPER_SECRET"]);
+}
+
+export function loadSimulationOracleAdminKeypair(): Keypair | null {
+  return loadKeypairByEnvNames(["SIMULATION_ORACLE_ADMIN_SECRET", "DEPLOYER_SECRET", "KEEPER_SECRET"]);
+}
+
+export interface ProtectSorobanResources {
+  cpuInstructions: number;
+  readEntries: number;
+  writeEntries: number;
+  readBytes: number;
+  writeBytes: number;
+  minResourceFee: string;
 }
 
 export interface ProtectExecutionResult {
@@ -51,6 +72,7 @@ export interface ProtectExecutionResult {
   ledger?: number;
   error?: string;
   result?: unknown;
+  resources?: ProtectSorobanResources;
 }
 
 /**
@@ -66,12 +88,34 @@ export async function simulateAndExecuteProtect(opts: {
   maxRounds?: number;
   estCostBps?: bigint;
   dryRun?: boolean;
+  simulationTrack?: boolean;
+  protectorContractId?: string;
+  poolContractId?: string;
+  swapAdapterContractId?: string;
+  debtTokenContractId?: string;
 }): Promise<ProtectExecutionResult> {
   const cfg = getTestnetConfig();
+  const useSim = opts.simulationTrack ?? false;
+  const protectorId =
+    opts.protectorContractId ??
+    (useSim && cfg.kyroos.simulationKyroosProtector
+      ? cfg.kyroos.simulationKyroosProtector
+      : cfg.kyroos.kyroosProtector);
+  const poolId =
+    opts.poolContractId ?? (useSim && cfg.kyroos.simulationPool ? cfg.kyroos.simulationPool : cfg.blendV2.pool);
+  const swapAdapterId =
+    opts.swapAdapterContractId ??
+    (useSim && cfg.kyroos.simulationSwapAdapter ? cfg.kyroos.simulationSwapAdapter : cfg.kyroos.swapAdapter);
+  const debtTokenId =
+    opts.debtTokenContractId ??
+    (useSim && cfg.tokens.kusdc ? cfg.tokens.kusdc : cfg.tokens.blendUsdc);
+
   const server = new rpc.Server(opts.rpcUrl);
   const actionBytes = new Uint8Array(
     createHash("sha256").update(opts.actionIdHex).digest(),
   );
+  // Compute one deterministic swap deadline up front so sim1, sim2, and execution share identical args
+  const swapDeadline = BigInt(Math.floor(Date.now() / 1000) + 300);
 
   const sourcePub = opts.keeperKeypair?.publicKey() ?? SIM_NULL_ACCOUNT;
   const buildProtectTx = async (stage1Hint7: bigint, stage2SellHint7: bigint) => {
@@ -82,11 +126,12 @@ export async function simulateAndExecuteProtect(opts: {
       estCostBps: opts.estCostBps ?? 50n,
       stage1Hint7,
       stage2SellHint7,
+      swapDeadline,
     });
     const sourceAcc = opts.keeperKeypair
       ? await server.getAccount(sourcePub)
       : new Account(SIM_NULL_ACCOUNT, "0");
-    const op = new Contract(cfg.kyroos.kyroosProtector).call(
+    const op = new Contract(protectorId).call(
       "protect",
       Address.fromString(opts.smartAccount).toScVal(),
       protectArg,
@@ -113,7 +158,7 @@ export async function simulateAndExecuteProtect(opts: {
     const fn = inv.function();
     if (fn.switch().name === "sorobanAuthorizedFunctionTypeContractFn") {
       const cf = fn.contractFn();
-      if (Address.fromScAddress(cf.contractAddress()).toString() === cfg.blendV2.pool && cf.functionName().toString() === "submit") {
+      if (Address.fromScAddress(cf.contractAddress()).toString() === poolId && cf.functionName().toString() === "submit") {
         const reqs = scValToNative(cf.args()[3]!) as Array<{ request_type: number; amount: bigint | number | string }>;
         for (const r of reqs) {
           if (r.request_type === 5 && stage1Hint7 === 0n) stage1Hint7 = BigInt(r.amount);
@@ -137,11 +182,11 @@ export async function simulateAndExecuteProtect(opts: {
   }
 
   const ruleByContract = new Map<string, number>([
-    [cfg.kyroos.kyroosProtector, opts.contextRuleId],
-    [cfg.blendV2.pool, opts.contextRuleId + 1],
-    [cfg.kyroos.swapAdapter, opts.contextRuleId + 2],
+    [protectorId, opts.contextRuleId],
+    [poolId, opts.contextRuleId + 1],
+    [swapAdapterId, opts.contextRuleId + 2],
     [cfg.tokens.xlmSac, opts.contextRuleId + 3],
-    [cfg.tokens.blendUsdc, opts.contextRuleId + 4],
+    [debtTokenId, opts.contextRuleId + 4],
   ]);
 
   // Zero-signer CallContract auth entry injection for smart_account sub-invocations
@@ -204,9 +249,21 @@ export async function simulateAndExecuteProtect(opts: {
     return { simulated: false, executed: false, error: errText };
   }
 
+  const simTxData = finalSim.transactionData.build();
+  const simRes = simTxData.resources();
+  const simFoot = simRes.footprint();
+  const resources: ProtectSorobanResources = {
+    cpuInstructions: simRes.instructions(),
+    readEntries: simFoot.readOnly().length,
+    writeEntries: simFoot.readWrite().length,
+    readBytes: simRes.diskReadBytes(),
+    writeBytes: simRes.writeBytes(),
+    minResourceFee: finalSim.minResourceFee ?? "0",
+  };
+
   const retval = finalSim.result?.retval ? scValToNative(finalSim.result.retval) : undefined;
   if (opts.dryRun || !opts.keeperKeypair) {
-    return { simulated: true, executed: false, result: retval };
+    return { simulated: true, executed: false, result: retval, resources };
   }
 
   const prepared = await server.prepareTransaction(txWithAuth);
@@ -218,50 +275,118 @@ export async function simulateAndExecuteProtect(opts: {
     txHash: res.hash,
     ledger: res.ledger,
     result: res.returnValue ?? retval,
+    resources,
   };
 }
 
+export interface DiscoveredAccountEvent {
+  smartAccount: string;
+  ruleId: number;
+  ledger: number;
+  kind: "installed" | "uninstalled";
+}
+
+export interface DiscoveryBatchResult {
+  accounts: Array<{ smartAccount: string; ruleId: number }>;
+  uninstalled: string[];
+  nextCursor: string | null;
+  latestLedger: number;
+}
+
+/**
+ * Queries Soroban RPC `getEvents` with full cursor pagination across KyroosPolicy
+ * `policy_installed` and `policy_uninstalled` events to maintain SQLite rule registries.
+ */
 export async function discoverInstalledSmartAccounts(
   rpcUrl: string,
   startLedger: number,
-): Promise<Array<{ smartAccount: string; ruleId: number }>> {
+  opts?: {
+    cursor?: string | null;
+    policyIds?: string[];
+    pageLimit?: number;
+    maxPages?: number;
+    fetchImpl?: typeof fetch;
+  },
+): Promise<DiscoveryBatchResult> {
   const cfg = getTestnetConfig();
-  if (startLedger <= 0) return [];
-  const res = await fetch(rpcUrl, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "getEvents",
-      params: {
-        startLedger,
-        filters: [
-          {
-            type: "contract",
-            contractIds: [cfg.kyroos.kyroosPolicy],
-          },
-        ],
-        pagination: { limit: 50 },
-      },
-    }),
-  });
-  if (!res.ok) return [];
-  const payload = (await res.json()) as {
-    result?: { events?: Array<{ topic?: string[]; value?: string }> };
-  };
-  const found: Array<{ smartAccount: string; ruleId: number }> = [];
-  for (const ev of payload.result?.events ?? []) {
-    try {
-      const topics = (ev.topic ?? []).map((t) => scValToNative(xdr.ScVal.fromXDR(t, "base64")));
-      if (topics[0] === "policy_installed" && typeof topics[1] === "string") {
-        const val = ev.value ? scValToNative(xdr.ScVal.fromXDR(ev.value, "base64")) : null;
-        const ruleId = typeof val?.context_rule_id === "number" ? val.context_rule_id : 1;
-        found.push({ smartAccount: topics[1], ruleId });
-      }
-    } catch {
-      // ignore unrelated/malformed events
-    }
+  if (startLedger <= 0 && !opts?.cursor) {
+    return { accounts: [], uninstalled: [], nextCursor: null, latestLedger: 0 };
   }
-  return found;
+  const policyIds = opts?.policyIds ?? [
+    cfg.kyroos.kyroosPolicy,
+    ...(cfg.kyroos.simulationKyroosPolicy ? [cfg.kyroos.simulationKyroosPolicy] : []),
+  ];
+  const limit = opts?.pageLimit ?? 100;
+  const maxPages = opts?.maxPages ?? 20;
+  const fetchFn = opts?.fetchImpl ?? fetch;
+
+  const installedMap = new Map<string, number>();
+  const uninstalledSet = new Set<string>();
+  let cursor = opts?.cursor ?? undefined;
+  let lastSeenCursor: string | null = opts?.cursor ?? null;
+  let latestLedger = 0;
+
+  for (let page = 0; page < maxPages; page += 1) {
+    const pagination = cursor ? { limit, cursor } : { limit };
+    const params = cursor
+      ? { filters: [{ type: "contract", contractIds: policyIds }], pagination }
+      : { startLedger, filters: [{ type: "contract", contractIds: policyIds }], pagination };
+
+    const res = await fetchFn(rpcUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: page + 1,
+        method: "getEvents",
+        params,
+      }),
+    });
+    if (!res.ok) break;
+    const payload = (await res.json()) as {
+      result?: {
+        latestLedger?: number;
+        cursor?: string;
+        events?: Array<{ ledger?: number; pagingToken?: string; topic?: string[]; value?: string }>;
+      };
+    };
+    if (typeof payload.result?.latestLedger === "number") {
+      latestLedger = payload.result.latestLedger;
+    }
+    const events = payload.result?.events ?? [];
+    for (const ev of events) {
+      if (ev.pagingToken) lastSeenCursor = ev.pagingToken;
+      try {
+        const topics = (ev.topic ?? []).map((t) => scValToNative(xdr.ScVal.fromXDR(t, "base64")));
+        if (topics[0] === "policy_installed" && typeof topics[1] === "string") {
+          const val = ev.value ? scValToNative(xdr.ScVal.fromXDR(ev.value, "base64")) : null;
+          const ruleId = typeof val?.context_rule_id === "number" ? val.context_rule_id : 1;
+          installedMap.set(topics[1], ruleId);
+          uninstalledSet.delete(topics[1]);
+        } else if (topics[0] === "policy_uninstalled" && typeof topics[1] === "string") {
+          installedMap.delete(topics[1]);
+          uninstalledSet.add(topics[1]);
+        }
+      } catch {
+        // ignore unrelated/malformed events
+      }
+    }
+
+    const next = payload.result?.cursor;
+    if (next) lastSeenCursor = next;
+    if (!next || events.length < limit || next === cursor) {
+      break;
+    }
+    cursor = next;
+  }
+
+  return {
+    accounts: Array.from(installedMap.entries()).map(([smartAccount, ruleId]) => ({
+      smartAccount,
+      ruleId,
+    })),
+    uninstalled: Array.from(uninstalledSet),
+    nextCursor: lastSeenCursor,
+    latestLedger,
+  };
 }

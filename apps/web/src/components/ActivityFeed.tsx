@@ -32,14 +32,58 @@ interface RecentAction {
 
 const KEEPER_URL = (import.meta.env.VITE_KEEPER_URL as string | undefined) ?? "http://127.0.0.1:8787";
 
+function extractTxHash(detail: string): string | null {
+  try {
+    const parsed = JSON.parse(detail) as { txHash?: unknown };
+    if (typeof parsed.txHash === "string" && /^[a-f0-9]{64}$/i.test(parsed.txHash)) {
+      return parsed.txHash;
+    }
+  } catch {
+    // fallback to plain-text regex extraction
+  }
+  const match = detail.match(/(?:txHash["':=\s]+|tx=)?([a-f0-9]{64})/i);
+  return match ? match[1]! : null;
+}
+
+interface ParsedActionCost {
+  stage1RepaidUsdc: string | null;
+  stage2SwappedXlm: string | null;
+  stage2RepaidUsdc: string | null;
+  feeXlm: string | null;
+  cpuInsns: number | null;
+}
+
+function parseActionCost(detail: string): ParsedActionCost | null {
+  try {
+    const start = detail.indexOf("{");
+    if (start < 0) return null;
+    const p = JSON.parse(detail.slice(start)) as Record<string, unknown>;
+    const r = p.resources as Record<string, unknown> | undefined;
+    const fmt7 = (v: unknown) =>
+      typeof v === "string" || typeof v === "number" ? (Number(v) / 1e7).toFixed(2) : null;
+    return {
+      stage1RepaidUsdc: fmt7(p.stage1_repaid),
+      stage2SwappedXlm: fmt7(p.stage2_swapped_col),
+      stage2RepaidUsdc: fmt7(p.stage2_repaid),
+      feeXlm:
+        r && (typeof r.minResourceFee === "string" || typeof r.minResourceFee === "number")
+          ? (Number(r.minResourceFee) / 1e7).toFixed(4)
+          : null,
+      cpuInsns: r && typeof r.cpuInstructions === "number" ? r.cpuInstructions : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function ActivityFeed({
   title,
   smartAccountFilter,
-  xlmUsdPrice = 0.12,
+  xlmUsdPrice = null,
 }: {
   title: string;
   smartAccountFilter?: string | null;
-  xlmUsdPrice?: number;
+  xlmUsdPrice?: number | null;
 }) {
   const [keeperEvents, setKeeperEvents] = useState<KeeperEvt[]>([]);
   const [chainEvents, setChainEvents] = useState<OnChainKyroosEvent[]>([]);
@@ -81,7 +125,7 @@ export function ActivityFeed({
   }, [smartAccountFilter]);
 
   const handleExportCsv = () => {
-    const csv = buildScheduleVdaCsv(chainEvents, xlmUsdPrice);
+    const csv = buildScheduleVdaCsv(chainEvents, xlmUsdPrice ?? 0);
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -156,6 +200,22 @@ export function ActivityFeed({
                         <span className="font-mono text-zinc-500">Ledger #{ev.ledger}</span>
                       </div>
                       <p className="mt-1.5 text-zinc-300">{ev.detail}</p>
+                      {(Boolean(ev.stage1Repaid7 && ev.stage1Repaid7 > 0n) ||
+                        Boolean(ev.stage2SwappedCol7 && ev.stage2SwappedCol7 > 0n) ||
+                        Boolean(ev.stage2Repaid7 && ev.stage2Repaid7 > 0n)) && (
+                        <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-emerald-300">
+                          {Boolean(ev.stage1Repaid7 && ev.stage1Repaid7 > 0n) && (
+                            <span className="rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5">
+                              Stage 1: {(Number(ev.stage1Repaid7!) / 1e7).toFixed(2)} USDC
+                            </span>
+                          )}
+                          {Boolean(ev.stage2SwappedCol7 && ev.stage2SwappedCol7 > 0n) && (
+                            <span className="rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5">
+                              Stage 2 Swap: {(Number(ev.stage2SwappedCol7!) / 1e7).toFixed(2)} XLM
+                            </span>
+                          )}
+                        </div>
+                      )}
                       <div className="mt-2 flex items-center justify-between text-[11px] text-zinc-500">
                         <a
                           href={stellarExpertAccountUrl(ev.smartAccount)}
@@ -216,18 +276,44 @@ export function ActivityFeed({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  {keeperEvents.slice(0, 15).map((evt, idx) => (
-                    <div
-                      key={`${evt.actionId}-${evt.ledger}-${idx}`}
-                      className="rounded-lg border border-zinc-800 bg-[#141416] p-3 text-xs"
-                    >
-                      <div className="flex items-center justify-between">
-                        <strong className="text-zinc-200">{evt.kind}</strong>
-                        <span className="font-mono text-zinc-500">Ledger #{evt.ledger}</span>
+                  {keeperEvents.slice(0, 15).map((evt, idx) => {
+                    const txHash = extractTxHash(evt.detail);
+                    const cost = parseActionCost(evt.detail);
+                    return (
+                      <div
+                        key={`${evt.actionId}-${evt.ledger}-${idx}`}
+                        className="rounded-lg border border-zinc-800 bg-[#141416] p-3 text-xs"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <strong className="text-zinc-200">{evt.kind}</strong>
+                          <div className="flex items-center gap-2.5">
+                            {txHash && (
+                              <a
+                                href={stellarExpertTxUrl(txHash)}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="inline-flex items-center gap-1 font-mono text-emerald-400 hover:underline"
+                              >
+                                {txHash.slice(0, 10)}... <ExternalLink className="size-3" />
+                              </a>
+                            )}
+                            <span className="font-mono text-zinc-500">Ledger #{evt.ledger}</span>
+                          </div>
+                        </div>
+                        {cost && (
+                          <div className="mt-1.5 flex flex-wrap gap-2 text-[11px] text-zinc-300">
+                            {cost.stage1RepaidUsdc && <span>S1 Repaid: ${cost.stage1RepaidUsdc}</span>}
+                            {cost.stage2SwappedXlm && <span>S2 Swapped: {cost.stage2SwappedXlm} XLM</span>}
+                            {cost.feeXlm && <span className="text-emerald-400">Fee Cost: {cost.feeXlm} XLM</span>}
+                            {cost.cpuInsns !== null && (
+                              <span className="text-zinc-500">CPU: {cost.cpuInsns.toLocaleString()}</span>
+                            )}
+                          </div>
+                        )}
+                        <p className="mt-1 break-words text-zinc-400">{evt.detail}</p>
                       </div>
-                      <p className="mt-1 break-words text-zinc-400">{evt.detail}</p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </ScrollArea>

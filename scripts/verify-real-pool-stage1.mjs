@@ -1,0 +1,588 @@
+import { createHash, generateKeyPairSync, randomBytes, sign as cryptoSign } from "node:crypto";
+import { readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import {
+  assertTestnetOnly,
+  createRunOutputDir,
+  enforceRunCapsAndFloor,
+  findLatestRunFile,
+  loadMergedEnv,
+  readSpendCaps,
+} from "./_testnet-safety.mjs";
+
+const ROOT = process.cwd();
+const require = createRequire(resolve(ROOT, "packages/sdk/package.json"));
+const { Address, Asset, BASE_FEE, Contract, Keypair, Operation, SorobanDataBuilder, TransactionBuilder, nativeToScVal, rpc, xdr } =
+  require("@stellar/stellar-sdk");
+
+import {
+  buildWebAuthnKeyData,
+  computeAuthDigestV08,
+  computeHealthFactor7,
+  derToCompactLowS,
+  encodeAuthPayloadV08,
+  encodeBlendRequests,
+  encodeKyroosAccountParams,
+  encodeSignerExternal,
+  fetchLiveTestnetSnapshot,
+  fetchTokenBalancesAll7,
+  formatFixed7,
+  fundViaFriendbot,
+  getTestnetConfig,
+  packWebAuthnSigData,
+  submitAndPoll,
+  toBase64Url,
+} from "../packages/sdk/dist/index.js";
+import { loadKeeperKeypair, simulateAndExecuteProtect } from "../apps/keeper/dist/index.js";
+
+function keypairFromMergedEnv(env, varName) {
+  const secret = env[varName]?.trim() ?? "";
+  return secret ? Keypair.fromSecret(secret) : null;
+}
+
+function makeVirtualWebAuthnPasskey() {
+  const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const spki = publicKey.export({ format: "der", type: "spki" });
+  const pubKey65 = new Uint8Array(spki.subarray(spki.length - 65));
+  const rawCredId = randomBytes(32);
+  const credentialId = toBase64Url(rawCredId);
+  const rpIdHash = createHash("sha256").update("localhost").digest();
+  const authenticatorData = Buffer.concat([rpIdHash, Buffer.from([0x05, 0, 0, 0, 1])]);
+
+  return {
+    credentialId,
+    rawCredId,
+    pubKey65,
+    signDigest(digest32) {
+      const clientData = Buffer.from(
+        JSON.stringify({
+          type: "webauthn.get",
+          challenge: toBase64Url(digest32),
+          origin: "http://localhost:5173",
+          crossOrigin: false,
+        }),
+        "utf8",
+      );
+      const clientDataHash = createHash("sha256").update(clientData).digest();
+      const signedMsg = Buffer.concat([authenticatorData, clientDataHash]);
+      const derSig = cryptoSign("sha256", signedMsg, privateKey);
+      return {
+        signature64: derToCompactLowS(new Uint8Array(derSig)),
+        authenticatorData: new Uint8Array(authenticatorData),
+        clientData: new Uint8Array(clientData),
+      };
+    },
+  };
+}
+
+async function callWithVirtualPasskey(server, sponsor, cfg, saId, passkey, contractId, method, args) {
+  const acc = await server.getAccount(sponsor.publicKey());
+  const built = new TransactionBuilder(acc, {
+    fee: String(Number(BASE_FEE) * 200),
+    networkPassphrase: cfg.networkPassphrase,
+  })
+    .addOperation(new Contract(contractId).call(method, ...args))
+    .setTimeout(60)
+    .build();
+
+  const sim = await server.simulateTransaction(built);
+  if (!rpc.Api.isSimulationSuccess(sim)) {
+    throw new Error(`${method} sim failed: ${sim.error}`);
+  }
+
+  const networkId = createHash("sha256").update(cfg.networkPassphrase).digest();
+  const expLedger = sim.latestLedger + 120;
+  const keyData = buildWebAuthnKeyData(passkey.pubKey65, passkey.credentialId);
+  const signerScVal = encodeSignerExternal(cfg.ozSmartAccountV080.webauthnVerifier, keyData);
+
+  const signedAuth = (sim.result?.auth ?? []).map((entry) => {
+    if (entry.credentials().switch().name !== "sorobanCredentialsAddress") return entry;
+    const addrCreds = entry.credentials().address();
+    if (Address.fromScAddress(addrCreds.address()).toString() !== saId) return entry;
+
+    const contextRuleIds = [];
+    const collect = (inv) => {
+      contextRuleIds.push(0);
+      for (const sub of inv.subInvocations()) collect(sub);
+    };
+    collect(entry.rootInvocation());
+
+    const preimage = xdr.HashIdPreimage.envelopeTypeSorobanAuthorization(
+      new xdr.HashIdPreimageSorobanAuthorization({
+        networkId,
+        nonce: addrCreds.nonce(),
+        signatureExpirationLedger: expLedger,
+        invocation: entry.rootInvocation(),
+      }),
+    );
+    const sigPayload = new Uint8Array(createHash("sha256").update(preimage.toXDR()).digest());
+    const authDigest = computeAuthDigestV08({
+      account: saId,
+      contextRuleIds,
+      signaturePayload: sigPayload,
+    });
+
+    const signed = passkey.signDigest(authDigest);
+    const creds = new xdr.SorobanAddressCredentials({
+      address: addrCreds.address(),
+      nonce: addrCreds.nonce(),
+      signatureExpirationLedger: expLedger,
+      signature: encodeAuthPayloadV08(contextRuleIds, [
+        { signer: signerScVal, sigData: xdr.ScVal.scvBytes(packWebAuthnSigData(signed).toXDR()) },
+      ]),
+    });
+    return new xdr.SorobanAuthorizationEntry({
+      credentials: xdr.SorobanCredentials.sorobanCredentialsAddress(creds),
+      rootInvocation: entry.rootInvocation(),
+    });
+  });
+
+  const signedOp = Operation.invokeHostFunction({
+    func: built.operations[0].func,
+    auth: signedAuth,
+  });
+  const txFresh = new TransactionBuilder(await server.getAccount(sponsor.publicKey()), {
+    fee: String(Number(BASE_FEE) * 400),
+    networkPassphrase: cfg.networkPassphrase,
+  })
+    .addOperation(signedOp)
+    .setTimeout(60)
+    .build();
+  const sim2 = await server.simulateTransaction(txFresh);
+  if (!rpc.Api.isSimulationSuccess(sim2)) {
+    throw new Error(`sim2 failed (${method}): ${sim2.error}`);
+  }
+  const preparedRaw = await server.prepareTransaction(txFresh);
+  // Pad Soroban resource bounds slightly so volatile DeFi state updates (like Blend reserve accrual) never trip ResourceLimitExceeded
+  const rawSd = preparedRaw.toEnvelope().v1().tx().ext().sorobanData();
+  const rawRes = rawSd.resources();
+  const paddedSd = new SorobanDataBuilder(rawSd.toXDR())
+    .setResources(
+      rawRes.instructions() + 2_000_000,
+      rawRes.diskReadBytes() + 2048,
+      rawRes.writeBytes() + 2048,
+    )
+    .setResourceFee(BigInt(rawSd.resourceFee().toString()) + 200_000n)
+    .build();
+  const prepared = TransactionBuilder.cloneFrom(preparedRaw, {
+    fee: String(BigInt(preparedRaw.fee) + 200_000n),
+    sorobanData: paddedSd,
+  }).build();
+  prepared.sign(sponsor);
+  return submitAndPoll(server, prepared);
+}
+
+function computePoolOracleHf7(snap) {
+  if (!snap || snap.debtUsdc7 <= 0n || !snap.blendPoolOracleXlm14 || snap.blendPoolOracleXlm14 <= 0n) return null;
+  const pDebt14 =
+    snap.blendPoolOracleUsdc14 && snap.blendPoolOracleUsdc14 > 0n
+      ? snap.blendPoolOracleUsdc14
+      : 100_000_000_000_000n;
+  return computeHealthFactor7(
+    snap.collateralXlm7,
+    snap.blendPoolOracleXlm14,
+    snap.xlmReserve.cFactor7,
+    snap.debtUsdc7,
+    pDebt14,
+    snap.usdcReserve.lFactor7,
+  );
+}
+
+function expertTx(hash) {
+  return `https://stellar.expert/explorer/testnet/tx/${hash}`;
+}
+
+async function fetchSnapshotWithRetry(saId) {
+  for (let i = 1; i <= 5; i += 1) {
+    try {
+      return await fetchLiveTestnetSnapshot(saId);
+    } catch (err) {
+      if (i === 5) throw err;
+      await new Promise((r) => setTimeout(r, 1500 * i));
+    }
+  }
+}
+
+async function sendTokenTransfer(server, cfg, signer, tokenId, fromPub, toAddr, amount7) {
+  const tx = new TransactionBuilder(await server.getAccount(signer.publicKey()), {
+    fee: String(Number(BASE_FEE) * 150),
+    networkPassphrase: cfg.networkPassphrase,
+  })
+    .addOperation(
+      new Contract(tokenId).call(
+        "transfer",
+        Address.fromString(fromPub).toScVal(),
+        Address.fromString(toAddr).toScVal(),
+        nativeToScVal(amount7, { type: "i128" }),
+      ),
+    )
+    .setTimeout(60)
+    .build();
+  const prep = await server.prepareTransaction(tx);
+  prep.sign(signer);
+  return submitAndPoll(server, prep);
+}
+
+async function cleanupSmartAccount({ server, cfg, sponsor, dustHelper, saId, passkey }) {
+  const cleanupTxs = {};
+  const saVal = Address.fromString(saId).toScVal();
+
+  // 1. Repay any Blend USDC debt on CCEBVD...
+  let snap = await fetchSnapshotWithRetry(saId);
+  if (snap.debtUsdc7 > 0n) {
+    // Allow small buffer (up to 0.50 USDC) for per-second accrued Blend interest
+    const repayBuffer = 50_000n;
+    const needed = snap.debtUsdc7 + repayBuffer;
+    const saBals = await fetchTokenBalancesAll7(saId, cfg.sorobanRpc);
+    if (saBals.usdc7 < needed) {
+      const shortfall = needed - saBals.usdc7;
+      if (shortfall > 5_000_000n) {
+        throw new Error(
+          `Cleanup shortfall ${formatFixed7(shortfall, 4)} USDC exceeds 0.50 USDC interest tolerance`,
+        );
+      }
+      if (!dustHelper) {
+        throw new Error("Need DEMO_USER_SECRET or sponsor Blend USDC to cover accrued Blend interest dust");
+      }
+      const topup = await sendTokenTransfer(
+        server,
+        cfg,
+        dustHelper,
+        cfg.tokens.blendUsdc,
+        dustHelper.publicKey(),
+        saId,
+        shortfall,
+      );
+      cleanupTxs.usdcInterestDustTopup = { hash: topup.hash, url: expertTx(topup.hash) };
+    }
+    const repayRes = await callWithVirtualPasskey(server, sponsor, cfg, saId, passkey, cfg.blendV2.pool, "submit", [
+      saVal,
+      saVal,
+      saVal,
+      encodeBlendRequests([{ address: cfg.tokens.blendUsdc, amount7: needed, requestType: 5 }]),
+    ]);
+    cleanupTxs.repayDebt = { hash: repayRes.hash, url: expertTx(repayRes.hash) };
+    snap = await fetchSnapshotWithRetry(saId);
+  }
+
+  // 2. Withdraw all XLM collateral back to Smart Account (+0.05 XLM headroom; Blend caps to 100% of bTokens)
+  if (snap.collateralXlm7 > 0n) {
+    const withdrawRes = await callWithVirtualPasskey(
+      server,
+      sponsor,
+      cfg,
+      saId,
+      passkey,
+      cfg.blendV2.pool,
+      "submit",
+      [
+        saVal,
+        saVal,
+        saVal,
+        encodeBlendRequests([
+          { address: cfg.tokens.xlmSac, amount7: snap.collateralXlm7 + 500_000n, requestType: 3 },
+        ]),
+      ],
+    );
+    cleanupTxs.withdrawCollateral = { hash: withdrawRes.hash, url: expertTx(withdrawRes.hash) };
+  }
+
+  // 3. Return residual Blend USDC dust to dustHelper (if any) and sweep remaining XLM back to sponsor
+  const postBals = await fetchTokenBalancesAll7(saId, cfg.sorobanRpc);
+  if (postBals.usdc7 > 1_000n && dustHelper) {
+    const retUsdc = await callWithVirtualPasskey(
+      server,
+      sponsor,
+      cfg,
+      saId,
+      passkey,
+      cfg.tokens.blendUsdc,
+      "transfer",
+      [saVal, Address.fromString(dustHelper.publicKey()).toScVal(), nativeToScVal(postBals.usdc7, { type: "i128" })],
+    );
+    cleanupTxs.returnResidualUsdc = { hash: retUsdc.hash, url: expertTx(retUsdc.hash) };
+  }
+  const reserveLeaveXlm7 = 1_000_000n; // leave 0.1 XLM on throwaway C... contract if any
+  if (postBals.xlm7 > reserveLeaveXlm7) {
+    const sweepAmt = postBals.xlm7 - reserveLeaveXlm7;
+    const sweepRes = await callWithVirtualPasskey(
+      server,
+      sponsor,
+      cfg,
+      saId,
+      passkey,
+      cfg.tokens.xlmSac,
+      "transfer",
+      [saVal, Address.fromString(sponsor.publicKey()).toScVal(), nativeToScVal(sweepAmt, { type: "i128" })],
+    );
+    cleanupTxs.sweepXlm = { hash: sweepRes.hash, url: expertTx(sweepRes.hash), amountXlm: formatFixed7(sweepAmt, 4) };
+  }
+
+  const finalSnap = await fetchSnapshotWithRetry(saId);
+  const finalBals = await fetchTokenBalancesAll7(saId, cfg.sorobanRpc);
+  if (finalSnap.debtUsdc7 > 0n || finalSnap.collateralXlm7 > 0n) {
+    throw new Error(
+      `Cleanup incomplete on ${saId}: debtUsdc7=${finalSnap.debtUsdc7} collateralXlm7=${finalSnap.collateralXlm7}`,
+    );
+  }
+  return {
+    cleanedUp: true,
+    cleanupTxs,
+    residualSmartAccount: {
+      collateralXlm: formatFixed7(finalSnap.collateralXlm7, 4),
+      debtUsdc: formatFixed7(finalSnap.debtUsdc7, 4),
+      xlm: formatFixed7(finalBals.xlm7, 4),
+      usdc: formatFixed7(finalBals.usdc7, 4),
+    },
+  };
+}
+
+async function verifyLastRunCleanup(cfg) {
+  const latestPath = findLatestRunFile(ROOT, "real-pool-stage1-last-run.json");
+  if (!latestPath) {
+    console.log("[cleanup] No prior real-pool-stage1-last-run.json under docs/runs/; nothing open to verify.");
+    return;
+  }
+  const prev = JSON.parse(readFileSync(latestPath, "utf8"));
+  if (!prev.smartAccount) {
+    console.log(`[cleanup] Prior run ${latestPath} has no smartAccount; skipping.`);
+    return;
+  }
+  const snap = await fetchSnapshotWithRetry(prev.smartAccount);
+  const bals = await fetchTokenBalancesAll7(prev.smartAccount, cfg.sorobanRpc);
+  console.log(
+    `[cleanup] Latest run ${prev.smartAccount}: debt=${formatFixed7(snap.debtUsdc7, 4)} USDC, collateral=${formatFixed7(snap.collateralXlm7, 4)} XLM, saXlm=${formatFixed7(bals.xlm7, 4)} XLM`,
+  );
+  if (snap.debtUsdc7 > 0n || snap.collateralXlm7 > 0n) {
+    throw new Error(
+      `Unclosed real-pool position on ${prev.smartAccount}: debt=${snap.debtUsdc7} collateral=${snap.collateralXlm7}`,
+    );
+  }
+  console.log("[cleanup] Confirmed last real-pool Smart Account has 0 debt & 0 collateral.");
+}
+
+async function main() {
+  const env = loadMergedEnv(ROOT);
+  const cfg = getTestnetConfig();
+  assertTestnetOnly({ networkPassphrase: cfg.networkPassphrase, rpcUrl: cfg.sorobanRpc, env });
+
+  if (process.argv.includes("--cleanup")) {
+    await verifyLastRunCleanup(cfg);
+    return;
+  }
+
+  const caps = readSpendCaps(env);
+  const server = new rpc.Server(cfg.sorobanRpc);
+  const sponsor = keypairFromMergedEnv(env, "TEST_USER_SECRET") ?? Keypair.random();
+  const dustHelper = keypairFromMergedEnv(env, "DEMO_USER_SECRET");
+  const keeper = loadKeeperKeypair() ?? sponsor;
+
+  const hRes = await fetch(`${cfg.horizon}/accounts/${sponsor.publicKey()}`);
+  if (!hRes.ok) {
+    await fundViaFriendbot(sponsor.publicKey());
+  }
+  const beforeSponsorBals = await fetchTokenBalancesAll7(sponsor.publicKey(), cfg.sorobanRpc);
+  const beforeSponsorXlmNum = Number(beforeSponsorBals.xlm7) / 1e7;
+
+  const fundXlmAmt = 2600;
+  const collateralXlm7 = 25_000_000_000n;
+  const borrowUsdcAmt = 210;
+  const borrowUsdc7 = 2_100_000_000n;
+
+  enforceRunCapsAndFloor({
+    xlmFundAmt: fundXlmAmt,
+    usdcBorrowAmt: borrowUsdcAmt,
+    sponsorXlmBalance: beforeSponsorXlmNum,
+    caps,
+  });
+
+  const proof = {
+    startedAt: new Date().toISOString(),
+    poolId: cfg.blendV2.pool,
+    note: "Demonstrates Kyroos guard + Stage 1 Reserve-First execution on real Blend Testnet pool CCEBVD using a Trigger-test setup (pool mockOracle is skewed vs guard price); NOT a live XLM price crash. Automatically cleans up borrowed USDC, withdraws XLM collateral, and sweeps unspent XLM back to sponsor.",
+    sponsor: sponsor.publicKey(),
+    caps,
+    balancesBefore: {
+      sponsorXlm: formatFixed7(beforeSponsorBals.xlm7, 4),
+      sponsorUsdc: formatFixed7(beforeSponsorBals.usdc7, 4),
+    },
+    txs: {},
+    before: {},
+    after: {},
+    cleanup: null,
+    balancesAfter: null,
+  };
+
+  let saId = null;
+  let passkey = null;
+  let runErr = null;
+
+  try {
+    console.log(`[1/6] Deploying OZ v0.8.0 Smart Account sponsored by ${sponsor.publicKey()}...`);
+    passkey = makeVirtualWebAuthnPasskey();
+    const keyData = buildWebAuthnKeyData(passkey.pubKey65, passkey.credentialId);
+    const signer = encodeSignerExternal(cfg.ozSmartAccountV080.webauthnVerifier, keyData);
+    const wasmHash = Buffer.from(cfg.ozSmartAccountV080.wasmHash, "hex");
+    const salt = createHash("sha256").update(passkey.rawCredId).digest();
+
+    const deployTx = new TransactionBuilder(await server.getAccount(sponsor.publicKey()), {
+      fee: String(Number(BASE_FEE) * 150),
+      networkPassphrase: cfg.networkPassphrase,
+    })
+      .addOperation(
+        Operation.createCustomContract({
+          address: new Address(sponsor.publicKey()),
+          wasmHash,
+          salt,
+          constructorArgs: [xdr.ScVal.scvVec([signer]), xdr.ScVal.scvMap([])],
+        }),
+      )
+      .setTimeout(45)
+      .build();
+    const prepDeploy = await server.prepareTransaction(deployTx);
+    prepDeploy.sign(sponsor);
+    const deployed = await submitAndPoll(server, prepDeploy);
+    saId = String(deployed.returnValue);
+    proof.smartAccount = saId;
+    proof.txs.deploySmartAccount = { hash: deployed.hash, url: expertTx(deployed.hash) };
+    console.log(`  -> SA=${saId} tx=${deployed.hash}`);
+
+    // Fund Smart Account with capped XLM amount
+    const funded = await sendTokenTransfer(
+      server,
+      cfg,
+      sponsor,
+      cfg.tokens.xlmSac,
+      sponsor.publicKey(),
+      saId,
+      BigInt(fundXlmAmt) * 10_000_000n,
+    );
+    proof.txs.fundSmartAccount = { hash: funded.hash, url: expertTx(funded.hash) };
+    console.log(`  -> Funded ${fundXlmAmt} XLM tx=${funded.hash}`);
+
+    console.log("[2/6] Supplying 2,500 XLM + Borrowing 210 Blend USDC on real Blend pool CCEBVD...");
+    const saVal = Address.fromString(saId).toScVal();
+    const blendRes = await callWithVirtualPasskey(server, sponsor, cfg, saId, passkey, cfg.blendV2.pool, "submit", [
+      saVal,
+      saVal,
+      saVal,
+      encodeBlendRequests([
+        { address: cfg.tokens.xlmSac, amount7: collateralXlm7, requestType: 2 },
+        { address: cfg.tokens.blendUsdc, amount7: borrowUsdc7, requestType: 4 },
+      ]),
+    ]);
+    proof.txs.supplyAndBorrow = { hash: blendRes.hash, url: expertTx(blendRes.hash) };
+    console.log(`  -> Supply+Borrow tx=${blendRes.hash}`);
+
+    const beforeSnap = await fetchSnapshotWithRetry(saId);
+    const poolHfBefore7 = computePoolOracleHf7(beforeSnap);
+    proof.before = {
+      collateralXlm: formatFixed7(beforeSnap.collateralXlm7, 2),
+      debtUsdc: formatFixed7(beforeSnap.debtUsdc7, 2),
+      reserveUsdc: formatFixed7(beforeSnap.walletUsdcBalance7, 2),
+      guardXlmUsd: beforeSnap.xlmPrice.pMin14 ? (Number(beforeSnap.xlmPrice.pMin14) / 1e14).toFixed(4) : null,
+      poolOracleXlmUsd: beforeSnap.blendPoolOracleXlm14
+        ? (Number(beforeSnap.blendPoolOracleXlm14) / 1e14).toFixed(4)
+        : null,
+      guardHf: beforeSnap.hf7 ? formatFixed7(beforeSnap.hf7, 4) : null,
+      poolOracleHf: poolHfBefore7 ? formatFixed7(poolHfBefore7, 4) : null,
+    };
+    console.log("  -> BEFORE protect:", proof.before);
+
+    console.log("[3/6] Arming KyroosPolicy (Trigger-test setup: trigger=1.35, target=1.65)...");
+    const paramsSc = encodeKyroosAccountParams({
+      protector: cfg.kyroos.kyroosProtector,
+      blendPool: cfg.blendV2.pool,
+      swapAdapter: cfg.kyroos.swapAdapter,
+      collateralAsset: cfg.tokens.xlmSac,
+      debtAsset: cfg.tokens.blendUsdc,
+      triggerHf7: 13_500_000n,
+      targetHf7: 16_500_000n,
+      maxCostBps: 200n,
+      maxRepayPerAction: 50_000_000_000n,
+      dailyCap: 100_000_000_000n,
+      cooldownLedgers: 12,
+    });
+    const actRes = await callWithVirtualPasskey(
+      server,
+      sponsor,
+      cfg,
+      saId,
+      passkey,
+      cfg.kyroos.kyroosProtector,
+      "activate_policy",
+      [saVal, paramsSc],
+    );
+    const ruleId = Number(actRes.returnValue);
+    proof.ruleId = ruleId;
+    proof.txs.armPolicy = { hash: actRes.hash, url: expertTx(actRes.hash) };
+    console.log(`  -> Armed rule_id=${ruleId} tx=${actRes.hash}`);
+
+    console.log("[4/6] Running single Stage 1 protect() execution (execution enabled ONLY for this scripted call)...");
+    const protRes = await simulateAndExecuteProtect({
+      rpcUrl: cfg.sorobanRpc,
+      keeperKeypair: keeper,
+      smartAccount: saId,
+      contextRuleId: ruleId,
+      actionIdHex: randomBytes(32).toString("hex"),
+      dryRun: false,
+    });
+    if (!protRes.executed || !protRes.txHash) {
+      throw new Error(`Stage 1 protect did not execute: ${protRes.error ?? JSON.stringify(protRes)}`);
+    }
+    proof.txs.stage1Protect = { hash: protRes.txHash, url: expertTx(protRes.txHash) };
+    proof.resources = protRes.resources ?? null;
+    console.log(`  -> Stage 1 protect confirmed! tx=${protRes.txHash}`);
+
+    const afterSnap = await fetchSnapshotWithRetry(saId);
+    const poolHfAfter7 = computePoolOracleHf7(afterSnap);
+    proof.after = {
+      collateralXlm: formatFixed7(afterSnap.collateralXlm7, 2),
+      debtUsdc: formatFixed7(afterSnap.debtUsdc7, 2),
+      reserveUsdc: formatFixed7(afterSnap.walletUsdcBalance7, 2),
+      guardHf: afterSnap.hf7 ? formatFixed7(afterSnap.hf7, 4) : null,
+      poolOracleHf: poolHfAfter7 ? formatFixed7(poolHfAfter7, 4) : null,
+    };
+    console.log("[5/6] AFTER protect:", proof.after);
+
+    if (!afterSnap.hf7 || !beforeSnap.hf7 || afterSnap.hf7 <= beforeSnap.hf7) {
+      throw new Error("Expected guard HF to increase after Stage 1 protect");
+    }
+  } catch (err) {
+    runErr = err;
+  } finally {
+    if (saId && passkey) {
+      console.log("[6/6] Cleaning up real-pool position (repay USDC debt -> withdraw XLM -> sweep XLM to sponsor)...");
+      try {
+        proof.cleanup = await cleanupSmartAccount({ server, cfg, sponsor, dustHelper, saId, passkey });
+        console.log("  -> Cleanup complete:", proof.cleanup.cleanupTxs);
+      } catch (cleanupErr) {
+        console.error("[verify-real-pool-stage1] Cleanup failed:", cleanupErr);
+        proof.cleanup = { cleanedUp: false, error: cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr) };
+        if (!runErr) runErr = cleanupErr;
+      }
+    }
+    const afterSponsorBals = await fetchTokenBalancesAll7(sponsor.publicKey(), cfg.sorobanRpc).catch(() => null);
+    if (afterSponsorBals) {
+      const deltaXlm7 = afterSponsorBals.xlm7 - beforeSponsorBals.xlm7;
+      proof.balancesAfter = {
+        sponsorXlm: formatFixed7(afterSponsorBals.xlm7, 4),
+        sponsorUsdc: formatFixed7(afterSponsorBals.usdc7, 4),
+        netDeltaXlm: formatFixed7(deltaXlm7, 4),
+      };
+      console.log("  -> Sponsor XLM net delta (fees only):", proof.balancesAfter.netDeltaXlm);
+    }
+    const { runDir } = createRunOutputDir(ROOT);
+    const outPath = resolve(runDir, "real-pool-stage1-last-run.json");
+    writeFileSync(outPath, JSON.stringify(proof, null, 2), "utf8");
+    console.log(`Saved real-pool Stage 1 run output -> ${outPath}`);
+  }
+
+  if (runErr) throw runErr;
+}
+
+main().catch((e) => {
+  console.error("[verify-real-pool-stage1] FAILED:", e);
+  process.exit(1);
+});

@@ -199,20 +199,34 @@ async function main() {
   const policyAndProtector = process.argv.includes("--policy-and-protector") && Boolean(t.kyroos?.dualOracleGuard);
 
   if (policyAndProtector) {
+    const swapWasmHash = await uploadWasm(server, deployer, "swap_adapter.wasm");
+    const swapDeploy = await deployContract(server, deployer, "SwapAdapter", swapWasmHash, [
+      xdr.ScVal.scvU32(0),
+      new Address(t.soroswap.router).toScVal(),
+      new Address(t.kyroos.dualOracleGuard).toScVal(),
+      nativeToScVal(500n, { type: "i128" }),
+    ]);
     const policyWasmHash = await uploadWasm(server, deployer, "kyroos_policy.wasm");
-    const policyDeploy = await deployContract(server, deployer, "KyroosPolicy", policyWasmHash, []);
+    const policyDeploy = await deployContract(server, deployer, "KyroosPolicy", policyWasmHash, [
+      new Address(t.kyroos.dualOracleGuard).toScVal(),
+      new Address(deployer.publicKey()).toScVal(),
+      xdr.ScVal.scvVec([new Address(t.blendV2.pool).toScVal()]),
+      xdr.ScVal.scvVec([new Address(swapDeploy.contractId).toScVal()]),
+    ]);
     const protectorWasmHash = await uploadWasm(server, deployer, "kyroos_protector.wasm");
     const protectorDeploy = await deployContract(server, deployer, "KyroosProtector", protectorWasmHash, [
       new Address(policyDeploy.contractId).toScVal(),
       new Address(t.kyroos.dualOracleGuard).toScVal(),
     ]);
+    t.kyroos.swapAdapter = swapDeploy.contractId;
+    t.kyroos.txHashes.swapAdapter = swapDeploy.txHash;
     t.kyroos.kyroosPolicy = policyDeploy.contractId;
     t.kyroos.txHashes.kyroosPolicy = policyDeploy.txHash;
     t.kyroos.kyroosProtector = protectorDeploy.contractId;
     t.kyroos.txHashes.kyroosProtector = protectorDeploy.txHash;
     t.kyroos.deployedAt = new Date().toISOString();
     writeFileSync(NETWORKS_PATH, `${JSON.stringify(networks, null, 2)}\n`, "utf8");
-    console.log("[done] Updated kyroosPolicy & kyroosProtector in packages/math-vectors/networks.json");
+    console.log("[done] Updated swapAdapter, kyroosPolicy & kyroosProtector in packages/math-vectors/networks.json");
     return;
   }
 
@@ -228,9 +242,9 @@ async function main() {
     const guardDeploy = await deployContract(server, deployer, "DualOracleGuard", guardWasmHash, [
       new Address(t.oracles.reflectorExternalCexDex).toScVal(),
       new Address(t.kyroos.redstoneSep40Adapter).toScVal(),
-      xdr.ScVal.scvU64(xdr.Uint64.fromString("604800")),
+      xdr.ScVal.scvU64(xdr.Uint64.fromString("21600")),
       nativeToScVal(300n, { type: "i128" }),
-      xdr.ScVal.scvU32(3),
+      xdr.ScVal.scvU32(6),
       aliases,
     ]);
     const protectorWasmHash = await uploadWasm(server, deployer, "kyroos_protector.wasm");
@@ -289,9 +303,9 @@ async function main() {
   const guardDeploy = await deployContract(server, deployer, "DualOracleGuard", guardWasmHash, [
     new Address(t.oracles.reflectorExternalCexDex).toScVal(),
     new Address(rsDeploy.contractId).toScVal(),
-    xdr.ScVal.scvU64(xdr.Uint64.fromString("604800")),
+    xdr.ScVal.scvU64(xdr.Uint64.fromString("21600")),
     nativeToScVal(300n, { type: "i128" }),
-    xdr.ScVal.scvU32(3),
+    xdr.ScVal.scvU32(6),
     aliases,
   ]);
 
@@ -300,11 +314,18 @@ async function main() {
   const swapDeploy = await deployContract(server, deployer, "SwapAdapter", swapWasmHash, [
     xdr.ScVal.scvU32(0),
     new Address(t.soroswap.router).toScVal(),
+    new Address(guardDeploy.contractId).toScVal(),
+    nativeToScVal(500n, { type: "i128" }),
   ]);
 
   // 4. KyroosPolicy
   const policyWasmHash = await uploadWasm(server, deployer, "kyroos_policy.wasm");
-  const policyDeploy = await deployContract(server, deployer, "KyroosPolicy", policyWasmHash, []);
+  const policyDeploy = await deployContract(server, deployer, "KyroosPolicy", policyWasmHash, [
+    new Address(guardDeploy.contractId).toScVal(),
+    new Address(deployer.publicKey()).toScVal(),
+    xdr.ScVal.scvVec([new Address(t.blendV2.pool).toScVal()]),
+    xdr.ScVal.scvVec([new Address(swapDeploy.contractId).toScVal()]),
+  ]);
 
   // 5. KyroosProtector
   const protectorWasmHash = await uploadWasm(server, deployer, "kyroos_protector.wasm");

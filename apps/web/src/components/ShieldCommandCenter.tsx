@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Address, xdr } from "@stellar/stellar-sdk";
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   Pause,
   Play,
   ShieldAlert,
+  ShieldOff,
   TrendingDown,
 } from "lucide-react";
 import {
@@ -24,12 +25,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
+import { Slider } from "@/components/ui/slider";
 import type { TranslationDict } from "@/i18n";
 import {
+  estimateVaultCallFee,
   getActivePositionAddress,
   getActiveSmartAccountAddress,
   stellarExpertTxUrl,
   submitSessionContractCall,
+  uninstallShieldPolicy,
   type ActiveSession,
 } from "@/wallet";
 import { BlendPositionPanel } from "./BlendPositionPanel";
@@ -63,12 +67,66 @@ export function ShieldCommandCenter({
   const activeSa = getActiveSmartAccountAddress(session);
   const activeAddr = getActivePositionAddress(session);
   const policy = snapshot?.policyState ?? null;
+  const [whatIfDropPct, setWhatIfDropPct] = useState(15);
   const triggerHf7 = policy?.triggerHf7 ?? 11_500_000n;
   const targetHf7 = policy?.targetHf7 ?? 13_000_000n;
 
+  const whatIf = useMemo(() => {
+    const xlmP = snapshot?.xlmPrice.pMin14 ?? null;
+    const usdcP = snapshot?.usdcPrice.pMax14 ?? null;
+    if (!snapshot || snapshot.debtUsdc7 <= 0n || xlmP === null || usdcP === null || xlmP <= 0n || usdcP <= 0n) {
+      return null;
+    }
+    const shockedXlm14 = (xlmP * BigInt(100 - whatIfDropPct)) / 100n;
+    const cFactor = snapshot.xlmReserve.cFactor7;
+    const lFactor = snapshot.usdcReserve.lFactor7;
+    const liabDenom = (snapshot.debtUsdc7 * usdcP * 10_000_000n) / (lFactor > 0n ? lFactor : 10_000_000n);
+    const projectedHf7 = liabDenom > 0n ? (snapshot.collateralXlm7 * shockedXlm14 * cFactor) / liabDenom : 999_000_000n;
+    const thresholdsAtDrop = computePositionThresholds({
+      collateralXlm7: snapshot.collateralXlm7,
+      debtUsdc7: snapshot.debtUsdc7,
+      xlmPrice14: shockedXlm14,
+      usdcPrice14: usdcP,
+      cFactor7: cFactor,
+      lFactor7: lFactor,
+      triggerHf7,
+    });
+    const stage1AtDrop7 = computeStage1Repay(
+      snapshot.collateralXlm7,
+      shockedXlm14,
+      cFactor,
+      snapshot.debtUsdc7,
+      usdcP,
+      lFactor,
+      targetHf7,
+      snapshot.walletUsdcBalance7 > 0n ? snapshot.walletUsdcBalance7 : snapshot.debtUsdc7,
+    );
+    return {
+      shockedXlm14,
+      projectedHf7,
+      liqPrice14: thresholdsAtDrop.liquidationXlmPrice14,
+      stage1AtDrop7,
+    };
+  }, [snapshot, whatIfDropPct, triggerHf7, targetHf7]);
+
+  const daysToLiq = useMemo(() => {
+    if (!snapshot || snapshot.debtUsdc7 <= 0n || !snapshot.hf7) return null;
+    const hfVal = Number(snapshot.hf7) / 1e7;
+    if (hfVal <= 1) return { days: 0, aprPct: 0, utilPct: 0 };
+    const bSup = Number(snapshot.usdcReserve.bSupply);
+    const dSup = Number(snapshot.usdcReserve.dSupply);
+    const u = bSup > 0 ? Math.min(1, Math.max(0, dSup / bSup)) : 0;
+    return {
+      days: null as number | null,
+      aprPct: null as number | null,
+      utilPct: u * 100,
+    };
+  }, [snapshot]);
+
   const metrics = useMemo(() => {
-    const xlmP = snapshot?.xlmPrice.pMin14 ?? 12_000_000_000_000n;
-    const usdcP = snapshot?.usdcPrice.pMax14 ?? 100_000_000_000_000n;
+    const xlmP = snapshot?.xlmPrice.pMin14 ?? null;
+    const usdcP = snapshot?.usdcPrice.pMax14 ?? null;
+    if (xlmP === null || usdcP === null || xlmP <= 0n || usdcP <= 0n) return null;
     return computePositionThresholds({
       collateralXlm7: snapshot?.collateralXlm7 ?? 0n,
       debtUsdc7: snapshot?.debtUsdc7 ?? 0n,
@@ -82,12 +140,15 @@ export function ShieldCommandCenter({
 
   const stage1Needed7 = useMemo(() => {
     if (!snapshot || snapshot.debtUsdc7 <= 0n) return 0n;
+    const xlmP = snapshot.xlmPrice.pMin14;
+    const usdcP = snapshot.usdcPrice.pMax14;
+    if (xlmP === null || usdcP === null) return null;
     return computeStage1Repay(
       snapshot.collateralXlm7,
-      snapshot.xlmPrice.pMin14,
+      xlmP,
       snapshot.xlmReserve.cFactor7,
       snapshot.debtUsdc7,
-      snapshot.usdcPrice.pMax14,
+      usdcP,
       snapshot.usdcReserve.lFactor7,
       targetHf7,
       snapshot.walletUsdcBalance7 > 0n ? snapshot.walletUsdcBalance7 : snapshot.debtUsdc7,
@@ -111,6 +172,7 @@ export function ShieldCommandCenter({
   const handleTogglePause = () => {
     if (!session || !activeSa || !policy) return;
     const nextPaused = !policy.paused;
+    const callArgs = [Address.fromString(activeSa).toScVal(), xdr.ScVal.scvBool(nextPaused)];
     onRequestPreview({
       title: nextPaused ? "Pause Kyroos Auto-Shield" : "Resume Kyroos Auto-Shield",
       contractId: cfg.kyroos.kyroosPolicy,
@@ -126,12 +188,35 @@ export function ShieldCommandCenter({
           ? `~0.02 XLM Soroban fee deducted from Wallet ${session.address.slice(0, 6)}...`
           : "~0.02 XLM Soroban network fee",
       rawArgsJson: JSON.stringify({ smart_account: activeSa, paused: nextPaused }, null, 2),
+      estimateFee: () => estimateVaultCallFee(session, cfg.kyroos.kyroosPolicy, "set_paused", callArgs),
       onConfirm: async () => {
-        const res = await submitSessionContractCall(session, cfg.kyroos.kyroosPolicy, "set_paused", [
-          Address.fromString(activeSa).toScVal(),
-          xdr.ScVal.scvBool(nextPaused),
-        ]);
+        const res = await submitSessionContractCall(session, cfg.kyroos.kyroosPolicy, "set_paused", callArgs);
         onTxSuccess(`Shield ${nextPaused ? "paused" : "resumed"} on-chain`, res.hash);
+      },
+    });
+  };
+
+  const handleUninstallShield = () => {
+    if (!session || !activeSa || !policy) return;
+    onRequestPreview({
+      title: "Revoke & Uninstall Auto-Shield Policy",
+      contractId: activeSa,
+      method: "remove_context_rule",
+      summaryLines: [
+        `Removes Keeper Context Rule #${policy.ruleId} & triggers KyroosPolicy::uninstall()`,
+        "Your collateral and USDC stay 100% inside your Personal Vault; 5s Keepers can no longer act",
+      ],
+      bounds: ["Owner-only revocation — you can re-arm anytime from the Arm Rule tab"],
+      worstCaseCost:
+        session.kind === "external"
+          ? `~0.02 XLM Soroban fee deducted from Wallet ${session.address.slice(0, 6)}...`
+          : "~0.02 XLM Soroban network fee",
+      rawArgsJson: JSON.stringify({ smart_account: activeSa, context_rule_id: policy.ruleId }, null, 2),
+      estimateFee: () =>
+        estimateVaultCallFee(session, activeSa, "remove_context_rule", [xdr.ScVal.scvU32(policy.ruleId)]),
+      onConfirm: async () => {
+        const res = await uninstallShieldPolicy(session, policy.ruleId);
+        onTxSuccess(`Auto-Shield policy rule #${policy.ruleId} revoked on-chain`, res.hash);
       },
     });
   };
@@ -140,7 +225,6 @@ export function ShieldCommandCenter({
   const bufferUsedUsd = recentEvents
     .filter((e) => e.kind === "PROTECTED" && (!activeAddr || e.smartAccount === activeAddr))
     .reduce((acc, e) => acc + Number(e.stage1Repaid7 ?? 0n) / 1e7, 0);
-  const avoidedPenaltyUsd = (hasDebt ? metrics.debtUsd * 0.05 : 0) + bufferUsedUsd * 0.05;
 
   return (
     <div className="space-y-4">
@@ -148,11 +232,13 @@ export function ShieldCommandCenter({
       {snapshot && snapshot.oracleStatus !== "OK" && (
         <Alert className="border-red-500/40 bg-red-500/10 text-zinc-100">
           <ShieldAlert className="size-4 text-red-400" />
-          <AlertTitle className="text-red-300">Oracle Disagreement / Stale Halt</AlertTitle>
+          <AlertTitle className="text-red-300">
+            {snapshot.oracleStatus === "UNAVAILABLE" ? "Oracle Feed Unavailable — Halted" : "Oracle Disagreement / Stale Halt"}
+          </AlertTitle>
           <AlertDescription className="text-xs text-zinc-300">
-            Reflector (${(Number(snapshot.xlmPrice.pRef14) / 1e14).toFixed(4)}) vs RedStone ($
-            {(Number(snapshot.xlmPrice.pSec14) / 1e14).toFixed(4)}, spread {snapshot.oracleSpreadBps} bps). Auto-shield
-            paused to block fake-price triggers; manual Repay &amp; Exit remain unlocked.
+            Reflector ({snapshot.xlmPrice.pRef14 ? `$${(Number(snapshot.xlmPrice.pRef14) / 1e14).toFixed(4)}` : "Unavailable"}) vs RedStone (
+            {snapshot.xlmPrice.pSec14 ? `$${(Number(snapshot.xlmPrice.pSec14) / 1e14).toFixed(4)}` : "Unavailable"}, spread{" "}
+            {snapshot.oracleSpreadBps !== null ? `${snapshot.oracleSpreadBps} bps` : "—"}). Auto-shield paused; manual Repay &amp; Exit remain unlocked.
           </AlertDescription>
         </Alert>
       )}
@@ -160,7 +246,7 @@ export function ShieldCommandCenter({
       {poolIsOnIce && (
         <Alert className="border-amber-500/40 bg-amber-500/10 text-zinc-100">
           <AlertTriangle className="size-4 text-amber-400" />
-          <AlertTitle className="text-amber-300">Blend Pool &ldquo;On Ice&rdquo; (Status {snapshot?.poolStatus})</AlertTitle>
+          <AlertTitle className="text-amber-300">Testnet simulation pool &ldquo;On Ice&rdquo; (Status {snapshot?.poolStatus})</AlertTitle>
           <AlertDescription className="text-xs text-zinc-300">
             Borrowing &amp; flash loans are frozen by Blend, but Kyroos Reserve-First &amp; Iterative Mode B unwind remain active.
           </AlertDescription>
@@ -229,24 +315,34 @@ export function ShieldCommandCenter({
                   : "border-zinc-700 bg-zinc-900 text-zinc-300"
               }
             >
-              Blend Pool: {poolIsOnIce ? `On Ice (${snapshot?.poolStatus})` : "Active"}
+              Testnet simulation pool: {poolIsOnIce ? `On Ice (${snapshot?.poolStatus})` : "Active"}
             </Badge>
             <Badge variant="outline" className="border-zinc-800 bg-zinc-900 text-zinc-400">
               <KeyRound className="mr-1 size-3 text-zinc-400" /> {t.custodyBadge}
             </Badge>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             {policy ? (
-              <Button
-                size="sm"
-                variant="outline"
-                className="border-zinc-700 bg-[#1c1c20] text-zinc-200 hover:bg-zinc-800"
-                onClick={handleTogglePause}
-              >
-                {policy.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
-                {policy.paused ? "Resume Shield" : "Pause Shield"}
-              </Button>
+              <>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="border-zinc-700 bg-[#1c1c20] text-zinc-200 hover:bg-zinc-800"
+                  onClick={handleTogglePause}
+                >
+                  {policy.paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
+                  {policy.paused ? "Resume Shield" : "Pause Shield"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  onClick={handleUninstallShield}
+                  title="Remove CallContract authorization rule & uninstall KyroosPolicy"
+                >
+                  <ShieldOff className="size-3.5" /> Revoke Rule
+                </Button>
+              </>
             ) : (
               session && (
                 <Button size="sm" className="bg-zinc-100 text-zinc-950 hover:bg-zinc-200" onClick={onGoArmRule}>
@@ -292,8 +388,8 @@ export function ShieldCommandCenter({
           </CardHeader>
 
           <CardContent className="px-5 space-y-4">
-            {/* 3-Column KPI Header matching NEXUSCOIN card stats */}
-            <div className="grid grid-cols-3 gap-3">
+            {/* 4-Column KPI Header */}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
               <div>
                 <div className="text-[11px] text-zinc-500">Health Factor</div>
                 <div
@@ -307,26 +403,80 @@ export function ShieldCommandCenter({
               <div>
                 <div className="text-[11px] text-zinc-500">{t.dropToRescue}</div>
                 <div className="mt-0.5 text-lg font-semibold text-amber-400 tabular-nums">
-                  {hasDebt ? `${metrics.dropToRescuePct.toFixed(1)}%` : "—"}
+                  {!hasDebt || !metrics
+                    ? "—"
+                    : hf7 <= triggerHf7
+                      ? "0.0% (Triggered)"
+                      : `${Math.min(0, metrics.dropToRescuePct).toFixed(1)}%`}
                 </div>
               </div>
               <div>
                 <div className="text-[11px] text-zinc-500">{t.dropToLiquidation}</div>
                 <div className="mt-0.5 text-lg font-semibold text-red-400 tabular-nums">
-                  {hasDebt ? `${metrics.dropToLiquidationPct.toFixed(1)}%` : "—"}
+                  {!hasDebt || !metrics
+                    ? "—"
+                    : hf7 <= 10_000_000n
+                      ? "0.0% (In Rescue Zone)"
+                      : `${Math.min(0, metrics.dropToLiquidationPct).toFixed(1)}%`}
                 </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-zinc-500">{t.liqPriceLabel}</div>
+                <div className="mt-0.5 text-lg font-semibold text-orange-400 tabular-nums">
+                  {!hasDebt || !metrics ? "—" : `$${(Number(metrics.liquidationXlmPrice14) / 1e14).toFixed(4)}`}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-zinc-500">{t.daysToLiqLabel}</div>
+                <div
+                  className="mt-0.5 text-lg font-semibold text-zinc-100 tabular-nums"
+                  title={
+                    daysToLiq && daysToLiq.aprPct !== null
+                      ? `Assumes constant XLM price at ${daysToLiq.aprPct.toFixed(2)}% borrow APR (${daysToLiq.utilPct.toFixed(1)}% util)`
+                      : undefined
+                  }
+                >
+                  {!hasDebt ? "∞" : daysToLiq && daysToLiq.days !== null ? `${daysToLiq.days.toLocaleString()}d` : t.unavailable}
+                </div>
+                {hasDebt && daysToLiq && (
+                  <div className="text-[10px] text-zinc-500 tabular-nums">
+                    {daysToLiq.aprPct !== null ? `@${daysToLiq.aprPct.toFixed(1)}% APR` : `Util ${daysToLiq.utilPct.toFixed(1)}%`}
+                  </div>
+                )}
               </div>
             </div>
 
             <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                <span>{t.riskBandLabel}</span>
+                <span className="font-mono text-zinc-300">
+                  {!hasDebt
+                    ? "Green (No Debt)"
+                    : hf7 <= 10_000_000n
+                      ? "Red (Liquidation <= 1.00)"
+                      : hf7 <= triggerHf7
+                        ? "Orange (Rescue Zone)"
+                        : hf7 < targetHf7
+                          ? "Yellow (Watch Band)"
+                          : "Green (Safe)"}
+                </span>
+              </div>
+              <div className="grid h-2 w-full grid-cols-4 gap-0.5 overflow-hidden rounded-full bg-zinc-900">
+                <div className={hfCritical || hasDebt ? "bg-red-500/80" : "bg-zinc-800"} />
+                <div className={!hfCritical && hasDebt ? "bg-orange-500/80" : hfCritical ? "bg-zinc-800" : "bg-orange-500/20"} />
+                <div className={hfHealthy ? "bg-yellow-500/80" : "bg-zinc-800"} />
+                <div className={!hasDebt || hf7 >= targetHf7 ? "bg-emerald-500/90" : "bg-zinc-800"} />
+              </div>
               <Progress
                 value={hasDebt ? meterPct : 100}
-                className={`h-2 bg-zinc-800 ${
-                  hfHealthy
-                    ? "[&_[data-slot=progress-indicator]]:bg-emerald-500"
-                    : hfCritical
-                      ? "[&_[data-slot=progress-indicator]]:bg-red-500"
-                      : "[&_[data-slot=progress-indicator]]:bg-amber-500"
+                className={`h-1.5 bg-zinc-800 ${
+                  hfCritical
+                    ? "[&_[data-slot=progress-indicator]]:bg-red-500"
+                    : hf7 <= triggerHf7
+                      ? "[&_[data-slot=progress-indicator]]:bg-orange-500"
+                      : hf7 < targetHf7
+                        ? "[&_[data-slot=progress-indicator]]:bg-yellow-500"
+                        : "[&_[data-slot=progress-indicator]]:bg-emerald-500"
                 }`}
               />
               <div className="flex justify-between text-[11px] text-zinc-500">
@@ -340,7 +490,7 @@ export function ShieldCommandCenter({
               <div className="p-2.5">
                 <div className="text-[11px] text-zinc-500">Net Equity</div>
                 <div className="mt-0.5 text-sm font-semibold text-zinc-100 tabular-nums">
-                  ${metrics.netEquityUsd.toFixed(2)}
+                  {metrics ? `$${metrics.netEquityUsd.toFixed(2)}` : hasDebt ? "Unavailable" : "$0.00"}
                 </div>
               </div>
               <div className="p-2.5">
@@ -362,6 +512,44 @@ export function ShieldCommandCenter({
                 </div>
               </div>
             </div>
+
+            <div className="space-y-2 rounded-lg border border-zinc-800 bg-[#141416] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-zinc-300">{t.whatIfDropLabel}</span>
+                <span className="font-mono text-zinc-400 tabular-nums">
+                  -{whatIfDropPct}%{" "}
+                  {whatIf
+                    ? `($${(Number(whatIf.shockedXlm14) / 1e14).toFixed(4)} → HF ${formatFixed7(whatIf.projectedHf7, 2)} · Liq $${(Number(whatIf.liqPrice14) / 1e14).toFixed(4)})`
+                    : "(Open a debt position to stress-test)"}
+                </span>
+              </div>
+              <Slider
+                min={0}
+                max={40}
+                step={1}
+                value={[whatIfDropPct]}
+                onValueChange={(v) => setWhatIfDropPct(v[0] ?? 0)}
+              />
+              {whatIf && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                  <span
+                    className={
+                      whatIf.projectedHf7 <= 10_000_000n
+                        ? "text-red-400"
+                        : whatIf.projectedHf7 <= triggerHf7
+                          ? "text-orange-400"
+                          : whatIf.projectedHf7 < targetHf7
+                            ? "text-yellow-400"
+                            : "text-emerald-400"
+                    }
+                  >
+                    {whatIf.projectedHf7 <= triggerHf7
+                      ? `Triggers Shield (needs ~$${formatFixed7(whatIf.stage1AtDrop7, 2)} USDC Stage 1 repay)`
+                      : "Above trigger threshold — no rescue required"}
+                  </span>
+                </div>
+              )}
+            </div>
           </CardContent>
         </Card>
 
@@ -369,9 +557,16 @@ export function ShieldCommandCenter({
         <div className="flex flex-col gap-4">
           <PriceBar
             title={t.oracleBarTitle}
-            pRef14={snapshot?.xlmPrice.pRef14 ?? 12_000_000_000_000n}
-            pSec14={snapshot?.xlmPrice.pSec14 ?? 12_000_000_000_000n}
-            maxDevBps={300n}
+            pRef14={snapshot?.xlmPrice.pRef14 ?? null}
+            pSec14={snapshot?.xlmPrice.pSec14 ?? null}
+            pRefSpot14={snapshot?.xlmPrice.pRefSpot14 ?? null}
+            pSecSpot14={snapshot?.xlmPrice.pSecSpot14 ?? null}
+            refAgeSecs={snapshot?.xlmPrice.refAgeSecs ?? null}
+            secAgeSecs={snapshot?.xlmPrice.secAgeSecs ?? null}
+            blendPoolOracle14={snapshot?.blendPoolOracleXlm14 ?? null}
+            blendPoolOracleSynced={snapshot?.blendPoolOracleSynced ?? false}
+            oracleStatus={snapshot?.oracleStatus ?? "UNAVAILABLE"}
+            maxDevBps={snapshot?.oracleMaxDevBps ?? 300n}
             bandOkLabel={t.bandOk}
             bandHaltLabel={t.bandHalted}
           />
@@ -402,9 +597,9 @@ export function ShieldCommandCenter({
                   </div>
                 </div>
                 <div className="rounded-lg border border-zinc-800 bg-[#141416] p-2.5">
-                  <div className="text-[11px] text-zinc-500">Opp. Cost</div>
+                  <div className="text-[11px] text-zinc-500">Custody Model</div>
                   <div className="mt-0.5 font-semibold text-zinc-100">
-                    ${((snapshot ? Number(snapshot.walletUsdcBalance7) / 1e7 : 0) * 0.045).toFixed(2)}/yr
+                    Protection Layer
                   </div>
                 </div>
               </div>
@@ -412,10 +607,13 @@ export function ShieldCommandCenter({
 
             <CardFooter className="flex flex-wrap items-center justify-between gap-2 px-4 pt-1 text-xs text-zinc-400">
               <span>
-                Next Stage 1 estimate: <strong className="text-zinc-200">${formatFixed7(stage1Needed7, 2)} USDC</strong>
+                Next Stage 1 estimate:{" "}
+                <strong className="text-zinc-200">
+                  {stage1Needed7 !== null ? `$${formatFixed7(stage1Needed7, 2)} USDC` : "Unavailable"}
+                </strong>
               </span>
               <span className="text-zinc-500">
-                Liq Risk: ${avoidedPenaltyUsd.toFixed(2)} · Used: ${bufferUsedUsd.toFixed(2)}
+                Penalty avoided: Unavailable (formula: total_repaid_usd × pool_liquidation_discount; inputs: total_repaid_usd=${bufferUsedUsd.toFixed(2)}, pool_liquidation_discount=Unavailable)
               </span>
             </CardFooter>
           </Card>
@@ -424,8 +622,9 @@ export function ShieldCommandCenter({
 
       {/* Live Blend V2 Position Builder & Escape Hatch */}
       <BlendPositionPanel
+        t={t}
         session={session}
-        snapshot={snapshot}
+        realSnapshot={snapshot}
         onSessionUpdated={onSessionUpdated}
         onProgress={onProgress}
         onRequestPreview={onRequestPreview}

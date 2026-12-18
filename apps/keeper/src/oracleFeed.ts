@@ -8,15 +8,17 @@ import {
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
-import { networks } from "@kyroos/sdk";
+import { networks, normalizePrice, normalizeTimestamp } from "@kyroos/sdk";
 
 export interface LiveOracleRead {
-  xlmRedstone14: bigint;
-  xlmReflector14: bigint;
-  usdcRedstone14: bigint;
-  redstoneTsSecs: number;
-  reflectorTsSecs: number;
-  source: "live-testnet-rpc" | "fallback";
+  xlmRedstone14: bigint | null;
+  xlmReflector14: bigint | null;
+  usdcRedstone14: bigint | null;
+  usdcReflector14: bigint | null;
+  redstoneTsSecs: number | null;
+  reflectorTsSecs: number | null;
+  status: "OK" | "UNAVAILABLE";
+  source: "live-testnet-rpc" | "unavailable";
 }
 
 const DUMMY_SOURCE = Keypair.fromPublicKey(
@@ -46,43 +48,78 @@ async function simulateRead(
   return scValToNative(sim.result.retval);
 }
 
-export async function fetchLiveTestnetOraclePrices(rpcUrl: string): Promise<LiveOracleRead> {
+function encodeOtherAsset(symbol: string): xdr.ScVal {
+  return xdr.ScVal.scvVec([xdr.ScVal.scvSymbol("Other"), xdr.ScVal.scvSymbol(symbol)]);
+}
+
+function encodeStellarAsset(assetId: string): xdr.ScVal {
+  return xdr.ScVal.scvVec([xdr.ScVal.scvSymbol("Stellar"), Address.fromString(assetId).toScVal()]);
+}
+
+function parseSep40Read(
+  raw: unknown,
+  decimals: number | null,
+): { price14: bigint; tsSecs: number } | null {
+  if (!raw || typeof raw !== "object" || decimals === null) return null;
+  const obj = raw as { price?: bigint | number | string; timestamp?: bigint | number | string };
+  if (obj.price === undefined || obj.price === null || obj.timestamp === undefined || obj.timestamp === null) {
+    return null;
+  }
+  try {
+    return {
+      price14: normalizePrice(obj.price, decimals),
+      tsSecs: normalizeTimestamp(obj.timestamp),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchLiveTestnetOraclePrices(
+  rpcUrl: string,
+  simulationMode = false,
+): Promise<LiveOracleRead> {
   const server = new rpc.Server(rpcUrl);
-  const redstoneId = networks.testnet.oracles.redstoneMultiFeedAdapter;
-  const reflectorId = networks.testnet.oracles.reflectorExternalCexDex;
+  const primaryId =
+    simulationMode && networks.testnet.kyroos.simulationOracleA
+      ? networks.testnet.kyroos.simulationOracleA
+      : networks.testnet.oracles.reflectorExternalCexDex;
+  const secondaryId =
+    simulationMode && networks.testnet.kyroos.simulationOracleB
+      ? networks.testnet.kyroos.simulationOracleB
+      : networks.testnet.kyroos.redstoneSep40Adapter;
   const xlmSac = networks.testnet.tokens.xlmSac;
+  const debtTokenId =
+    simulationMode && networks.testnet.tokens.kusdc ? networks.testnet.tokens.kusdc : networks.testnet.tokens.blendUsdc;
+  const primaryXlmArg = simulationMode ? encodeStellarAsset(xlmSac) : encodeOtherAsset("XLM");
+  const primaryUsdcArg = simulationMode ? encodeStellarAsset(debtTokenId) : encodeOtherAsset("USDC");
 
-  const assetXlmEnum = xdr.ScVal.scvVec([
-    xdr.ScVal.scvSymbol("Stellar"),
-    Address.fromString(xlmSac).toScVal(),
+  const [rsDecRaw, refDecRaw, rsXlmRaw, rsUsdcRaw, refXlmRaw, refUsdcRaw] = await Promise.all([
+    simulateRead(server, secondaryId, "decimals", []).catch(() => null),
+    simulateRead(server, primaryId, "decimals", []).catch(() => null),
+    simulateRead(server, secondaryId, "lastprice", [encodeStellarAsset(xlmSac)]).catch(() => null),
+    simulateRead(server, secondaryId, "lastprice", [encodeStellarAsset(debtTokenId)]).catch(() => null),
+    simulateRead(server, primaryId, "lastprice", [primaryXlmArg]).catch(() => null),
+    simulateRead(server, primaryId, "lastprice", [primaryUsdcArg]).catch(() => null),
   ]);
 
-  const [rsXlmRaw, rsUsdcRaw, refXlmRaw] = await Promise.all([
-    simulateRead(server, redstoneId, "read_price_data_for_feed", [
-      nativeToScVal("XLM", { type: "string" }),
-    ]),
-    simulateRead(server, redstoneId, "read_price_data_for_feed", [
-      nativeToScVal("USDC", { type: "string" }),
-    ]),
-    simulateRead(server, reflectorId, "lastprice", [assetXlmEnum]),
-  ]);
+  const rsDecimals = rsDecRaw !== null ? Number(rsDecRaw) : null;
+  const refDecimals = refDecRaw !== null ? Number(refDecRaw) : null;
 
-  const rsXlm = rsXlmRaw as { price: bigint | number | string; package_timestamp: bigint | number };
-  const rsUsdc = rsUsdcRaw as { price: bigint | number | string };
-  const refXlm = refXlmRaw as { price: bigint | number | string; timestamp: bigint | number } | null;
+  const rsXlm = parseSep40Read(rsXlmRaw, rsDecimals);
+  const rsUsdc = parseSep40Read(rsUsdcRaw, rsDecimals);
+  const refXlm = parseSep40Read(refXlmRaw, refDecimals);
+  const refUsdc = parseSep40Read(refUsdcRaw, refDecimals);
 
-  const xlmRedstone14 = BigInt(rsXlm.price) * 1_000_000n;
-  const usdcRedstone14 = BigInt(rsUsdc.price) * 1_000_000n;
-  const xlmReflector14 = refXlm ? BigInt(refXlm.price) : xlmRedstone14;
-  const redstoneTsSecs = Math.floor(Number(rsXlm.package_timestamp) / 1000);
-  const reflectorTsSecs = refXlm ? Number(refXlm.timestamp) : redstoneTsSecs;
-
+  const ok = Boolean(rsXlm && refXlm);
   return {
-    xlmRedstone14,
-    xlmReflector14,
-    usdcRedstone14,
-    redstoneTsSecs,
-    reflectorTsSecs,
-    source: "live-testnet-rpc",
+    xlmRedstone14: rsXlm?.price14 ?? null,
+    xlmReflector14: refXlm?.price14 ?? null,
+    usdcRedstone14: rsUsdc?.price14 ?? null,
+    usdcReflector14: refUsdc?.price14 ?? null,
+    redstoneTsSecs: rsXlm?.tsSecs ?? null,
+    reflectorTsSecs: refXlm?.tsSecs ?? null,
+    status: ok ? "OK" : "UNAVAILABLE",
+    source: ok ? "live-testnet-rpc" : "unavailable",
   };
 }

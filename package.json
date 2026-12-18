@@ -10,10 +10,12 @@
   },
   "scripts": {
     "build": "pnpm --filter @kyroos/sdk build && pnpm --filter @kyroos/keeper build && pnpm -r build",
-    "test": "pnpm -r test",
+    "test": "pnpm -r test && node --test scripts/scripts.test.mjs",
+    "preflight": "node scripts/preflight.mjs",
     "typecheck": "pnpm --filter @kyroos/sdk build && pnpm --filter @kyroos/keeper build && pnpm -r typecheck",
     "dev:web": "pnpm --filter @kyroos/web dev",
     "dev:keeper": "pnpm --filter @kyroos/keeper dev",
+    "shadow:mainnet": "pnpm --filter @kyroos/keeper shadow:mainnet",
     "lab:run-all": "pnpm --filter @kyroos/lab run-all",
     "contracts:test": "cargo +stable-x86_64-pc-windows-gnu test --workspace --offline",
     "contracts:clippy": "cargo +stable-x86_64-pc-windows-gnu clippy --workspace --all-targets -- -D warnings",

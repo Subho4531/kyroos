@@ -26,7 +26,13 @@ pub enum ProtectorError {
     HealthNotImproved = 1206,
     DuplicateActionId = 1207,
     NotInitialized = 1208,
+    RuleNotBound = 1209,
+    SwapDeadlineExpired = 1210,
+    SwapDeadlineTooFar = 1211,
 }
+
+/// Maximum allowed keeper-supplied swap deadline horizon (10 minutes ahead of ledger timestamp).
+pub const MAX_SWAP_DEADLINE_WINDOW_SECS: u64 = 600;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -81,6 +87,7 @@ pub struct ProtectParams {
     pub est_cost_bps: i128,
     pub stage1_hint_7: i128,
     pub stage2_sell_hint_7: i128,
+    pub swap_deadline: u64,
 }
 
 #[contracttype]
@@ -97,7 +104,7 @@ pub struct ProtectResult {
 
 #[contracttype]
 #[derive(Clone)]
-enum ProtectorKey {
+pub enum ProtectorKey {
     PolicyContract,
     OracleGuard,
     UsedAction(Address, BytesN<32>),
@@ -204,13 +211,19 @@ fn evaluate_pool_hf(
 
         if b_tokens > 0 || d_tokens > 0 || is_col || is_debt {
             let vp = oracle.validate_price(&Asset::Stellar(addr.clone()));
-            if b_tokens > 0 && col_len < 8 {
+            if b_tokens > 0 {
+                if col_len >= 8 {
+                    panic_with_error!(e, ProtectorError::UnsupportedAsset);
+                }
                 let col_u = underlying_collateral_floor(b_tokens, res.data.b_rate)
                     .unwrap_or_else(|| panic_with_error!(e, ProtectorError::UnsupportedAsset));
                 col_terms[col_len] = (col_u, vp.p_min_14, res.config.c_factor as i128);
                 col_len += 1;
             }
-            if d_tokens > 0 && debt_len < 8 {
+            if d_tokens > 0 {
+                if debt_len >= 8 {
+                    panic_with_error!(e, ProtectorError::UnsupportedAsset);
+                }
                 let debt_u = underlying_debt_ceil(d_tokens, res.data.d_rate)
                     .unwrap_or_else(|| panic_with_error!(e, ProtectorError::UnsupportedAsset));
                 debt_terms[debt_len] = (debt_u, vp.p_max_14, res.config.l_factor as i128);
@@ -326,6 +339,26 @@ impl KyroosProtector {
     ) -> Result<ProtectResult, ProtectorError> {
         smart_account.require_auth();
 
+        // K-12: Require stored rule id bound to this smart_account
+        let bound_rule_id: u32 = e
+            .storage()
+            .persistent()
+            .get(&ProtectorKey::AccountRule(smart_account.clone()))
+            .ok_or(ProtectorError::RuleNotBound)?;
+        if bound_rule_id != params.context_rule_id {
+            return Err(ProtectorError::RuleNotBound);
+        }
+
+        // Enforce keeper-provided swap_deadline on-chain because zero-signer CallContract auth
+        // lets any permissionless submitter pick signature_expiration_ledger without user signing.
+        let now_secs = e.ledger().timestamp();
+        if params.swap_deadline < now_secs {
+            return Err(ProtectorError::SwapDeadlineExpired);
+        }
+        if params.swap_deadline > now_secs.saturating_add(MAX_SWAP_DEADLINE_WINDOW_SECS) {
+            return Err(ProtectorError::SwapDeadlineTooFar);
+        }
+
         let action_key = ProtectorKey::UsedAction(smart_account.clone(), params.action_id.clone());
         if e.storage().persistent().has(&action_key) {
             return Err(ProtectorError::DuplicateActionId);
@@ -422,7 +455,9 @@ impl KyroosProtector {
                 let new_pos =
                     pool_client.submit(&smart_account, &smart_account, &smart_account, &reqs);
                 stage1_repaid = needed_1;
-                remaining_cap -= needed_1;
+                remaining_cap = remaining_cap
+                    .checked_sub(needed_1)
+                    .ok_or(ProtectorError::ZeroAction)?;
                 let new_dt = new_pos.liabilities.get(debt_res.config.index).unwrap_or(0);
                 debt_u = underlying_debt_ceil(new_dt, debt_res.data.d_rate).unwrap_or(0);
             }
@@ -520,12 +555,15 @@ impl KyroosProtector {
                 }
             }
 
-            let min_out = mul_div_floor(
-                bounded_sell,
-                col_price.p_min_14 * (BPS_DENOM - cfg.max_cost_bps),
-                debt_price.p_max_14 * BPS_DENOM,
-            )
-            .unwrap_or(0);
+            let price_num = col_price
+                .p_min_14
+                .checked_mul(BPS_DENOM - cfg.max_cost_bps)
+                .ok_or(ProtectorError::SlippageExceeded)?;
+            let price_den = debt_price
+                .p_max_14
+                .checked_mul(BPS_DENOM)
+                .ok_or(ProtectorError::SlippageExceeded)?;
+            let min_out = mul_div_floor(bounded_sell, price_num, price_den).unwrap_or(0);
 
             let mut w_reqs = Vec::new(&e);
             w_reqs.push_back(Request {
@@ -536,14 +574,13 @@ impl KyroosProtector {
             let _after_w =
                 pool_client.submit(&smart_account, &smart_account, &smart_account, &w_reqs);
 
-            let deadline = e.ledger().timestamp() + 120;
             let swap_res = swap_client.try_swap_exact_in(
                 &smart_account,
                 &cfg.collateral_asset,
                 &cfg.debt_asset,
                 &bounded_sell,
                 &min_out,
-                &deadline,
+                &params.swap_deadline,
             );
 
             let swapped_out = match swap_res {
@@ -589,9 +626,15 @@ impl KyroosProtector {
                 });
                 let after_r =
                     pool_client.submit(&smart_account, &smart_account, &smart_account, &r_reqs);
-                stage2_swapped_col += bounded_sell;
-                stage2_repaid += repay_amt;
-                remaining_cap -= repay_amt;
+                stage2_swapped_col = stage2_swapped_col
+                    .checked_add(bounded_sell)
+                    .ok_or(ProtectorError::ZeroAction)?;
+                stage2_repaid = stage2_repaid
+                    .checked_add(repay_amt)
+                    .ok_or(ProtectorError::ZeroAction)?;
+                remaining_cap = remaining_cap
+                    .checked_sub(repay_amt)
+                    .ok_or(ProtectorError::ZeroAction)?;
 
                 let new_bt = after_r.collateral.get(col_res.config.index).unwrap_or(0);
                 let new_dt = after_r.liabilities.get(debt_res.config.index).unwrap_or(0);
@@ -612,10 +655,18 @@ impl KyroosProtector {
             .unwrap_or(0);
         }
 
-        let total_repaid = stage1_repaid + stage2_repaid;
+        let total_repaid = stage1_repaid
+            .checked_add(stage2_repaid)
+            .ok_or(ProtectorError::ZeroAction)?;
         if total_repaid <= 0 {
             policy_client.abort_execution(&smart_account, &params.context_rule_id);
             if refused {
+                let rule_key = ProtectorKey::AccountRule(smart_account.clone());
+                e.storage().persistent().extend_ttl(
+                    &rule_key,
+                    ACTION_TTL_THRESHOLD,
+                    ACTION_EXTEND_AMOUNT,
+                );
                 e.storage().persistent().set(&action_key, &true);
                 e.storage().persistent().extend_ttl(
                     &action_key,
@@ -648,6 +699,10 @@ impl KyroosProtector {
             return Err(ProtectorError::HealthNotImproved);
         }
 
+        let rule_key = ProtectorKey::AccountRule(smart_account.clone());
+        e.storage()
+            .persistent()
+            .extend_ttl(&rule_key, ACTION_TTL_THRESHOLD, ACTION_EXTEND_AMOUNT);
         e.storage().persistent().set(&action_key, &true);
         e.storage().persistent().extend_ttl(
             &action_key,
@@ -678,5 +733,432 @@ impl KyroosProtector {
             partial,
             refused,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    extern crate std;
+
+    use super::*;
+    use kyroos_common::{
+        blend::{ReserveConfig, ReserveData},
+        math::SCALAR_12,
+    };
+    use soroban_sdk::{
+        auth::{Context as AuthContext, CustomAccountInterface},
+        crypto::Hash,
+        testutils::Address as _,
+        xdr::{
+            InvokeContractArgs, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
+            SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, VecM,
+        },
+        Map, TryFromVal,
+    };
+
+    #[contract]
+    pub struct TestAuthAccount;
+
+    #[contractimpl]
+    impl CustomAccountInterface for TestAuthAccount {
+        type Signature = ();
+        type Error = ProtectorError;
+
+        fn __check_auth(
+            _env: Env,
+            _signature_payload: Hash<32>,
+            _signatures: (),
+            _auth_contexts: Vec<AuthContext>,
+        ) -> Result<(), ProtectorError> {
+            Ok(())
+        }
+    }
+
+    fn to_scval<T: IntoVal<Env, Val>>(e: &Env, v: T) -> ScVal {
+        ScVal::try_from_val(e, &v.into_val(e)).unwrap()
+    }
+
+    fn set_protect_auth(e: &Env, sa: &Address, prot_addr: &Address, p: &ProtectParams, nonce: i64) {
+        let entry = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+                address: sa.into(),
+                nonce,
+                signature_expiration_ledger: 2_000,
+                signature: to_scval(e, ()),
+            }),
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: prot_addr.into(),
+                    function_name: "protect".try_into().unwrap(),
+                    args: std::vec![to_scval(e, sa.clone()), to_scval(e, p.clone())]
+                        .try_into()
+                        .unwrap_or_else(|_| VecM::default()),
+                }),
+                sub_invocations: VecM::default(),
+            },
+        };
+        e.set_auths(&[entry]);
+    }
+
+    #[contracttype]
+    enum StubProtKey {
+        Reserves,
+        Positions(Address),
+        OraclePrice,
+        DuplicateRule,
+        RuleBound,
+    }
+
+    #[contract]
+    pub struct StubPool9Reserves;
+
+    #[contractimpl]
+    impl StubPool9Reserves {
+        pub fn seed(e: Env, reserves: Vec<Address>, pos: Positions, sa: Address) {
+            e.storage()
+                .instance()
+                .set(&StubProtKey::Reserves, &reserves);
+            e.storage()
+                .persistent()
+                .set(&StubProtKey::Positions(sa), &pos);
+        }
+
+        pub fn get_reserve_list(e: Env) -> Vec<Address> {
+            e.storage()
+                .instance()
+                .get(&StubProtKey::Reserves)
+                .unwrap_or_else(|| Vec::new(&e))
+        }
+
+        pub fn get_positions(e: Env, sa: Address) -> Positions {
+            e.storage()
+                .persistent()
+                .get(&StubProtKey::Positions(sa))
+                .unwrap_or(Positions {
+                    collateral: Map::new(&e),
+                    liabilities: Map::new(&e),
+                    supply: Map::new(&e),
+                })
+        }
+
+        pub fn get_reserve(e: Env, asset: Address) -> Reserve {
+            let list = Self::get_reserve_list(e.clone());
+            let mut idx = 0u32;
+            for (i, a) in list.iter().enumerate() {
+                if a == asset {
+                    idx = i as u32;
+                    break;
+                }
+            }
+            Reserve {
+                asset,
+                config: ReserveConfig {
+                    c_factor: 7_500_000,
+                    decimals: 7,
+                    enabled: true,
+                    index: idx,
+                    l_factor: 9_500_000,
+                    max_util: 9_500_000,
+                    r_base: 0,
+                    r_one: 0,
+                    r_three: 0,
+                    r_two: 0,
+                    reactivity: 0,
+                    supply_cap: i128::MAX,
+                    util: 0,
+                },
+                data: ReserveData {
+                    b_rate: SCALAR_12,
+                    b_supply: 0,
+                    backstop_credit: 0,
+                    d_rate: SCALAR_12,
+                    d_supply: 0,
+                    ir_mod: 0,
+                    last_time: 0,
+                },
+                scalar: 10_000_000,
+            }
+        }
+    }
+
+    #[contract]
+    pub struct StubOracle;
+
+    #[contractimpl]
+    impl StubOracle {
+        pub fn validate_price(e: Env, _asset: Asset) -> ValidatedPrice {
+            let now = e.ledger().timestamp();
+            ValidatedPrice {
+                p_ref_14: 10_000_000_000_000,
+                p_sec_14: 10_000_000_000_000,
+                p_min_14: 10_000_000_000_000,
+                p_max_14: 10_000_000_000_000,
+                ts_ref: now,
+                ts_sec: now,
+            }
+        }
+    }
+
+    #[contract]
+    pub struct StubPolicy;
+
+    #[contractimpl]
+    impl StubPolicy {
+        pub fn begin_execution(
+            e: Env,
+            _smart_account: Address,
+            _context_rule_id: u32,
+        ) -> PolicyState {
+            let dummy = e.current_contract_address();
+            let list: Vec<Address> = e
+                .storage()
+                .instance()
+                .get(&StubProtKey::Reserves)
+                .unwrap_or_else(|| Vec::new(&e));
+            let pool = list.get(0).unwrap_or_else(|| dummy.clone());
+            let col = list.get(1).unwrap_or_else(|| dummy.clone());
+            let debt = list.get(2).unwrap_or_else(|| dummy.clone());
+            PolicyState {
+                params: KyroosAccountParams {
+                    protector: dummy.clone(),
+                    blend_pool: pool,
+                    swap_adapter: dummy,
+                    collateral_asset: col,
+                    debt_asset: debt,
+                    trigger_hf_7: 11_500_000,
+                    target_hf_7: 13_000_000,
+                    max_cost_bps: 200,
+                    max_repay_per_action: 50_000_000_000,
+                    daily_cap: 100_000_000_000,
+                    cooldown_ledgers: 12,
+                },
+                runtime: PolicyRuntime {
+                    enabled: true,
+                    paused: false,
+                    last_action_ledger: 0,
+                    window_start_ledger: 100,
+                    daily_repaid: 0,
+                },
+            }
+        }
+
+        pub fn configure_targets(e: Env, pool: Address, col: Address, debt: Address) {
+            e.storage().instance().set(
+                &StubProtKey::Reserves,
+                &Vec::from_array(&e, [pool, col, debt]),
+            );
+        }
+    }
+
+    #[test]
+    fn k12_wrong_or_unbound_rule_id_rejected() {
+        let e = Env::default();
+        let sa = e.register(TestAuthAccount, ());
+        let policy = Address::generate(&e);
+        let oracle = Address::generate(&e);
+        let prot_addr = e.register(KyroosProtector, (policy, oracle));
+
+        let p = ProtectParams {
+            action_id: BytesN::from_array(&e, &[1u8; 32]),
+            context_rule_id: 0,
+            max_rounds: 3,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
+        };
+        let client = KyroosProtectorClient::new(&e, &prot_addr);
+
+        // Negative auth check: missing auth must fail before contract error
+        e.set_auths(&[]);
+        assert!(client.try_protect(&sa, &p).is_err());
+
+        // 1. Unbound account cannot execute protect()
+        set_protect_auth(&e, &sa, &prot_addr, &p, 1);
+        assert_eq!(
+            client.try_protect(&sa, &p),
+            Err(Ok(ProtectorError::RuleNotBound))
+        );
+
+        // 2. Bind rule id 4 and confirm wrong rule_id (0) rejected with RuleNotBound
+        e.as_contract(&prot_addr, || {
+            e.storage()
+                .persistent()
+                .set(&ProtectorKey::AccountRule(sa.clone()), &4u32);
+        });
+        assert_eq!(client.get_protector_rule(&sa), Some(4u32));
+        set_protect_auth(&e, &sa, &prot_addr, &p, 2);
+        assert_eq!(
+            client.try_protect(&sa, &p),
+            Err(Ok(ProtectorError::RuleNotBound))
+        );
+    }
+
+    #[test]
+    fn protector_rejects_duplicate_action_id() {
+        let e = Env::default();
+        let sa = e.register(TestAuthAccount, ());
+        let policy = Address::generate(&e);
+        let oracle = Address::generate(&e);
+        let prot_addr = e.register(KyroosProtector, (policy, oracle));
+
+        e.as_contract(&prot_addr, || {
+            e.storage()
+                .persistent()
+                .set(&ProtectorKey::AccountRule(sa.clone()), &4u32);
+            e.storage().persistent().set(
+                &ProtectorKey::UsedAction(sa.clone(), BytesN::from_array(&e, &[1u8; 32])),
+                &true,
+            );
+        });
+
+        let p = ProtectParams {
+            action_id: BytesN::from_array(&e, &[1u8; 32]),
+            context_rule_id: 4,
+            max_rounds: 3,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
+        };
+        let client = KyroosProtectorClient::new(&e, &prot_addr);
+
+        e.set_auths(&[]);
+        assert!(client.try_protect(&sa, &p).is_err());
+
+        set_protect_auth(&e, &sa, &prot_addr, &p, 1);
+        assert_eq!(
+            client.try_protect(&sa, &p),
+            Err(Ok(ProtectorError::DuplicateActionId))
+        );
+    }
+
+    #[test]
+    fn k07_more_than_8_positions_returns_unsupported_asset() {
+        let e = Env::default();
+        let sa = e.register(TestAuthAccount, ());
+        let pool_addr = e.register(StubPool9Reserves, ());
+        let oracle_addr = e.register(StubOracle, ());
+        let policy_addr = e.register(StubPolicy, ());
+        let prot_addr = e.register(KyroosProtector, (policy_addr.clone(), oracle_addr));
+
+        let mut reserves = Vec::new(&e);
+        let mut col_map = Map::new(&e);
+        for i in 0..9u32 {
+            let asset = Address::generate(&e);
+            reserves.push_back(asset);
+            col_map.set(i, 1_000_000_000i128);
+        }
+        let debt_asset = reserves.get_unchecked(8);
+        let mut liab_map = Map::new(&e);
+        liab_map.set(8u32, 500_000_000i128);
+
+        StubPool9ReservesClient::new(&e, &pool_addr).seed(
+            &reserves,
+            &Positions {
+                collateral: col_map,
+                liabilities: liab_map,
+                supply: Map::new(&e),
+            },
+            &sa,
+        );
+        StubPolicyClient::new(&e, &policy_addr).configure_targets(
+            &pool_addr,
+            &reserves.get_unchecked(0),
+            &debt_asset,
+        );
+        e.as_contract(&prot_addr, || {
+            e.storage()
+                .persistent()
+                .set(&ProtectorKey::AccountRule(sa.clone()), &0u32);
+        });
+
+        let p = ProtectParams {
+            action_id: BytesN::from_array(&e, &[9u8; 32]),
+            context_rule_id: 0,
+            max_rounds: 3,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
+        };
+        set_protect_auth(&e, &sa, &prot_addr, &p, 1);
+        let res = KyroosProtectorClient::new(&e, &prot_addr).try_protect(&sa, &p);
+        assert_eq!(res, Err(Ok(ProtectorError::UnsupportedAsset)));
+    }
+
+    #[test]
+    fn protect_enforces_swap_deadline_expired_too_far_and_valid() {
+        use soroban_sdk::testutils::Ledger as _;
+
+        let e = Env::default();
+        e.ledger().with_mut(|l| {
+            l.sequence_number = 1000;
+            l.timestamp = 1_750_000_000;
+        });
+        let sa = e.register(TestAuthAccount, ());
+        let policy = Address::generate(&e);
+        let oracle = Address::generate(&e);
+        let prot_addr = e.register(KyroosProtector, (policy, oracle));
+        e.as_contract(&prot_addr, || {
+            e.storage()
+                .persistent()
+                .set(&ProtectorKey::AccountRule(sa.clone()), &4u32);
+        });
+        let client = KyroosProtectorClient::new(&e, &prot_addr);
+
+        // 1. Expired deadline (< now) -> SwapDeadlineExpired (#1210)
+        let expired = ProtectParams {
+            action_id: BytesN::from_array(&e, &[11u8; 32]),
+            context_rule_id: 4,
+            max_rounds: 3,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: 1_749_999_999,
+        };
+        set_protect_auth(&e, &sa, &prot_addr, &expired, 1);
+        assert_eq!(
+            client.try_protect(&sa, &expired),
+            Err(Ok(ProtectorError::SwapDeadlineExpired))
+        );
+
+        // 2. Too far ahead (> now + 600s) -> SwapDeadlineTooFar (#1211)
+        let too_far = ProtectParams {
+            action_id: BytesN::from_array(&e, &[12u8; 32]),
+            context_rule_id: 4,
+            max_rounds: 3,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: 1_750_000_601,
+        };
+        set_protect_auth(&e, &sa, &prot_addr, &too_far, 2);
+        assert_eq!(
+            client.try_protect(&sa, &too_far),
+            Err(Ok(ProtectorError::SwapDeadlineTooFar))
+        );
+
+        // 3. Valid deadline (now + 300s) clears deadline guard cleanly (reaches UsedAction check)
+        e.as_contract(&prot_addr, || {
+            e.storage().persistent().set(
+                &ProtectorKey::UsedAction(sa.clone(), BytesN::from_array(&e, &[13u8; 32])),
+                &true,
+            );
+        });
+        let valid = ProtectParams {
+            action_id: BytesN::from_array(&e, &[13u8; 32]),
+            context_rule_id: 4,
+            max_rounds: 3,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: 1_750_000_300,
+        };
+        set_protect_auth(&e, &sa, &prot_addr, &valid, 3);
+        assert_eq!(
+            client.try_protect(&sa, &valid),
+            Err(Ok(ProtectorError::DuplicateActionId))
+        );
     }
 }

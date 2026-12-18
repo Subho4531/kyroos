@@ -18,7 +18,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import {
-  ensureProtectedVaultAndBalance,
+  buildVaultPreflightSteps,
+  estimateVaultCallFee,
   getActiveSmartAccountAddress,
   registerAccountWithKeeper,
   stellarExpertTxUrl,
@@ -54,7 +55,7 @@ export function ArmShieldCard({
   session,
   snapshot,
   onSessionUpdated,
-  onProgress,
+  onProgress: _onProgress,
   onRequestPreview,
   onTxSuccess,
 }: Props) {
@@ -87,7 +88,7 @@ export function ArmShieldCard({
       setTriggerHf("1.15");
       setTargetHf("1.30");
     } else {
-      setTriggerHf("1.08");
+      setTriggerHf("1.10");
       setTargetHf("1.21");
     }
   };
@@ -107,13 +108,16 @@ export function ArmShieldCard({
   const errors = useMemo(() => validatePolicyDraft(draft), [draft]);
 
   const safetyGate = useMemo(() => {
+    const xlmP = snapshot?.xlmPrice.pMin14 ?? null;
+    const usdcP = snapshot?.usdcPrice.pMax14 ?? null;
+    if (xlmP === null || usdcP === null || xlmP <= 0n || usdcP <= 0n) return null;
     const cFactor7 = snapshot?.xlmReserve.cFactor7 ?? 9_000_000n;
     const lFactor7 = snapshot?.usdcReserve.lFactor7 ?? 9_500_000n;
     return computePositionThresholds({
       collateralXlm7: snapshot?.collateralXlm7 ?? 0n,
       debtUsdc7: snapshot?.debtUsdc7 ?? 0n,
-      xlmPrice14: snapshot?.xlmPrice.pMin14 ?? 12_000_000_000_000n,
-      usdcPrice14: snapshot?.usdcPrice.pMax14 ?? 100_000_000_000_000n,
+      xlmPrice14: xlmP,
+      usdcPrice14: usdcP,
       cFactor7,
       lFactor7,
       triggerHf7: draft.triggerHf7,
@@ -159,6 +163,13 @@ export function ArmShieldCard({
         session.kind === "external"
           ? `~0.04 XLM gas deducted from Wallet ${session.address.slice(0, 6)}...${stage2Enabled ? ` + max ${(Number(draft.maxCostBps) / 100).toFixed(2)}% DEX slippage if Stage 2 fires` : ""}`
           : `~0.04 XLM network gas${stage2Enabled ? ` + max ${(Number(draft.maxCostBps) / 100).toFixed(2)}% DEX slippage if Stage 2 fires` : ""}`,
+      estimateFee: activeSa
+        ? () =>
+            estimateVaultCallFee(session, cfg.kyroos.kyroosProtector, "activate_policy", [
+              Address.fromString(activeSa).toScVal(),
+              encodedParams,
+            ])
+        : undefined,
       rawArgsJson: JSON.stringify(
         {
           personal_vault: displayVault,
@@ -176,38 +187,55 @@ export function ArmShieldCard({
         null,
         2,
       ),
-      onConfirm: async () => {
-        try {
-          let activeSession: ActiveSession = session;
-          let vaultId = activeSa ?? "";
-          if (session.kind === "external") {
-            const ensured = await ensureProtectedVaultAndBalance(session, 0n, onProgress);
-            activeSession = ensured.session;
-            vaultId = ensured.vaultAddress;
-            onSessionUpdated(ensured.session);
-          }
-          onProgress("Arming Kyroos Shield policy on-chain (approve wallet popup)...");
-          const res = await submitSessionContractCall(activeSession, cfg.kyroos.kyroosProtector, "activate_policy", [
-            Address.fromString(vaultId).toScVal(),
-            encodedParams,
-          ]);
-          await registerAccountWithKeeper(
-            vaultId,
-            session.kind === "external" ? `Wallet Vault (${session.address.slice(0, 6)})` : "WebAuthn Shield",
-          );
-          setLastTxHash(res.hash);
-          onTxSuccess(`Kyroos Shield armed on-chain (Rule #${String(res.returnValue ?? "1")})`, res.hash);
-        } finally {
-          onProgress(null);
-        }
-      },
+      steps:
+        session.kind === "external"
+          ? buildVaultPreflightSteps({
+              session,
+              requiredXlm7: 0n,
+              currentVaultXlm7: snapshot?.walletXlmBalance7 ?? 0n,
+              onSessionUpdated,
+              finalStep: {
+                id: "activate-policy",
+                label: "Arm Kyroos Auto-Shield",
+                detail: `Install 5 CallContract Policy Rules (${triggerHf} -> ${targetHf})`,
+                buttonText: "Arm Auto-Shield (Wallet Popup)",
+                run: async (readySession, vaultId) => {
+                  const res = await submitSessionContractCall(
+                    readySession,
+                    cfg.kyroos.kyroosProtector,
+                    "activate_policy",
+                    [Address.fromString(vaultId).toScVal(), encodedParams],
+                  );
+                  await registerAccountWithKeeper(
+                    vaultId,
+                    `Wallet Vault (${readySession.address.slice(0, 6)})`,
+                  );
+                  setLastTxHash(res.hash);
+                  onTxSuccess(`Kyroos Shield armed on-chain (Rule #${String(res.returnValue ?? "1")})`, res.hash);
+                  return { hash: res.hash };
+                },
+              },
+            })
+          : undefined,
+      onConfirm:
+        session.kind === "smart-account"
+          ? async () => {
+              const res = await submitSessionContractCall(session, cfg.kyroos.kyroosProtector, "activate_policy", [
+                Address.fromString(session.address).toScVal(),
+                encodedParams,
+              ]);
+              await registerAccountWithKeeper(session.address, "WebAuthn Shield");
+              setLastTxHash(res.hash);
+              onTxSuccess(`Kyroos Shield armed on-chain (Rule #${String(res.returnValue ?? "1")})`, res.hash);
+            }
+          : undefined,
     });
   };
 
   const presets: Array<{ id: Preset; title: string; sub: string; badge: string }> = [
     { id: "chill", title: "Chill (Early Cushion)", sub: "Trigger 1.25 -> Target 1.45", badge: "Conservative" },
     { id: "balanced", title: "Balanced (Default)", sub: "Trigger 1.15 -> Target 1.30", badge: "Recommended" },
-    { id: "tight", title: "Tight (Max Capital)", sub: "Trigger 1.08 -> Target 1.21", badge: "Tight" },
+    { id: "tight", title: "Tight (Max Capital)", sub: "Trigger 1.10 -> Target 1.21", badge: "Tight" },
   ];
 
   return (
@@ -269,10 +297,12 @@ export function ArmShieldCard({
               <strong className="text-zinc-200">Blend Live Safety Gate:</strong> c_factor{" "}
               {snapshot ? (Number(snapshot.xlmReserve.cFactor7) / 1e7).toFixed(2) : "0.90"} &times; l_factor{" "}
               {snapshot ? (Number(snapshot.usdcReserve.lFactor7) / 1e7).toFixed(2) : "0.95"} &rarr;{" "}
-              <strong className="text-zinc-100">{safetyGate.maxSafeLtvPct.toFixed(1)}% Max LTV</strong>
+              <strong className="text-zinc-100">
+                {safetyGate ? `${safetyGate.maxSafeLtvPct.toFixed(1)}% Max LTV` : "Unavailable"}
+              </strong>
             </span>
             <Badge variant="outline" className="border-zinc-700 bg-zinc-900 text-[11px] text-zinc-200">
-              Safe Leverage at {triggerHf} HF: {safetyGate.maxSafeLeverageX.toFixed(2)}x
+              Safe Leverage at {triggerHf} HF: {safetyGate ? `${safetyGate.maxSafeLeverageX.toFixed(2)}x` : "—"}
             </Badge>
           </div>
 

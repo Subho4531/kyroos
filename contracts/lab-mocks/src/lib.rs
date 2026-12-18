@@ -105,6 +105,7 @@ pub struct RedStonePriceData {
 #[contracttype]
 enum RedStoneKey {
     Feed(soroban_sdk::String),
+    History(soroban_sdk::String),
 }
 
 #[contract]
@@ -120,7 +121,32 @@ impl MockRedStoneMultiFeed {
         };
         e.storage()
             .persistent()
-            .set(&RedStoneKey::Feed(feed_id), &data);
+            .set(&RedStoneKey::Feed(feed_id.clone()), &data);
+
+        let mut hist = Vec::new(&e);
+        for i in 0..6u64 {
+            let offset_ms = (5 - i) * 300_000;
+            let t = ts_ms.saturating_sub(offset_ms);
+            hist.push_back(RedStonePriceData {
+                package_timestamp: t,
+                price: U256::from_u128(&e, price_8),
+                write_timestamp: t,
+            });
+        }
+        e.storage()
+            .persistent()
+            .set(&RedStoneKey::History(feed_id), &hist);
+    }
+
+    pub fn set_feed_history(e: Env, feed_id: soroban_sdk::String, ticks: Vec<RedStonePriceData>) {
+        if let Some(last) = ticks.last() {
+            e.storage()
+                .persistent()
+                .set(&RedStoneKey::Feed(feed_id.clone()), &last);
+        }
+        e.storage()
+            .persistent()
+            .set(&RedStoneKey::History(feed_id), &ticks);
     }
 
     pub fn read_price_data_for_feed(e: Env, feed_id: soroban_sdk::String) -> RedStonePriceData {
@@ -133,8 +159,24 @@ impl MockRedStoneMultiFeed {
     pub fn read_price_history(
         e: Env,
         feed_id: soroban_sdk::String,
-        _limit: u32,
+        limit: u32,
     ) -> Vec<RedStonePriceData> {
+        if limit == 0 {
+            return Vec::new(&e);
+        }
+        if let Some(hist) = e
+            .storage()
+            .persistent()
+            .get::<RedStoneKey, Vec<RedStonePriceData>>(&RedStoneKey::History(feed_id.clone()))
+        {
+            let n = hist.len();
+            let take = limit.min(n);
+            let mut out = Vec::new(&e);
+            for i in (n - take)..n {
+                out.push_back(hist.get_unchecked(i));
+            }
+            return out;
+        }
         let mut out = Vec::new(&e);
         if let Some(d) = e.storage().persistent().get(&RedStoneKey::Feed(feed_id)) {
             out.push_back(d);
@@ -197,15 +239,62 @@ impl MockAmm {
         min_out: i128,
     ) -> Result<i128, MockAmmError> {
         user.require_auth();
+        Self::execute_swap(&e, &user, &user, &token_in, &token_out, amount_in, min_out)
+    }
+
+    pub fn router_pair_for(e: Env, token_a: Address, token_b: Address) -> Address {
+        let a: Address = e.storage().instance().get(&AmmKey::TokenA).unwrap();
+        let b: Address = e.storage().instance().get(&AmmKey::TokenB).unwrap();
+        if (token_a == a && token_b == b) || (token_a == b && token_b == a) {
+            e.current_contract_address()
+        } else {
+            panic_with_error!(&e, MockAmmError::InvalidPair);
+        }
+    }
+
+    pub fn swap_exact_tokens_for_tokens(
+        e: Env,
+        amount_in: i128,
+        amount_out_min: i128,
+        path: Vec<Address>,
+        to: Address,
+        _deadline: u64,
+    ) -> Result<Vec<i128>, MockAmmError> {
+        if path.len() < 2 {
+            return Err(MockAmmError::InvalidPair);
+        }
+        let token_in = path.get_unchecked(0);
+        let token_out = path.get_unchecked(1);
+        let amount_out = Self::execute_swap(
+            &e,
+            &to,
+            &to,
+            &token_in,
+            &token_out,
+            amount_in,
+            amount_out_min,
+        )?;
+        Ok(Vec::from_array(&e, [amount_in, amount_out]))
+    }
+
+    fn execute_swap(
+        e: &Env,
+        payer: &Address,
+        recipient: &Address,
+        token_in: &Address,
+        token_out: &Address,
+        amount_in: i128,
+        min_out: i128,
+    ) -> Result<i128, MockAmmError> {
         let token_a: Address = e.storage().instance().get(&AmmKey::TokenA).unwrap();
         let token_b: Address = e.storage().instance().get(&AmmKey::TokenB).unwrap();
         let mut res_a: i128 = e.storage().instance().get(&AmmKey::ResA).unwrap();
         let mut res_b: i128 = e.storage().instance().get(&AmmKey::ResB).unwrap();
         let fee_bps: i128 = e.storage().instance().get(&AmmKey::FeeBps).unwrap();
 
-        let (res_in, res_out, a_to_b) = if token_in == token_a && token_out == token_b {
+        let (res_in, res_out, a_to_b) = if *token_in == token_a && *token_out == token_b {
             (res_a, res_b, true)
-        } else if token_in == token_b && token_out == token_a {
+        } else if *token_in == token_b && *token_out == token_a {
             (res_b, res_a, false)
         } else {
             return Err(MockAmmError::InvalidPair);
@@ -219,11 +308,11 @@ impl MockAmm {
             return Err(MockAmmError::InsufficientOutput);
         }
 
-        let in_client = TokenClient::new(&e, &token_in);
-        let out_client = TokenClient::new(&e, &token_out);
+        let in_client = TokenClient::new(e, token_in);
+        let out_client = TokenClient::new(e, token_out);
         let me = e.current_contract_address();
-        in_client.transfer(&user, &me, &amount_in);
-        out_client.transfer(&me, &user, &amount_out);
+        in_client.transfer(payer, &me, &amount_in);
+        out_client.transfer(&me, recipient, &amount_out);
 
         if a_to_b {
             res_a += amount_in;
