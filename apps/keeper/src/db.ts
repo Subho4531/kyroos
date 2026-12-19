@@ -28,6 +28,31 @@ export interface KeeperEventRecord {
   createdAt: number;
 }
 
+export interface MainnetShadowLogRecord {
+  id?: number;
+  ledger: number;
+  poolId: string;
+  poolStatus: number | null;
+  oracleStatus: string;
+  account: string;
+  hf7: string;
+  wouldHaveDone: string;
+  stage1RepayUsdc7: string;
+  stage2SellXlm7: string;
+  reason: string;
+  createdAt: number;
+}
+
+export interface KeeperErrorRecord {
+  id?: number;
+  reqId: string;
+  scope: string;
+  message: string;
+  detail?: string;
+  ledger?: number | null;
+  createdAt: number;
+}
+
 export class KeeperDb {
   private readonly db: DatabaseSync;
 
@@ -69,6 +94,43 @@ export class KeeperDb {
         label TEXT NOT NULL DEFAULT '',
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS keeper_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS shadow_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ledger INTEGER NOT NULL,
+        smart_account TEXT NOT NULL,
+        hf7 TEXT NOT NULL,
+        trigger_hf7 TEXT NOT NULL,
+        would_have_done TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS keeper_errors (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        req_id TEXT NOT NULL,
+        scope TEXT NOT NULL,
+        message TEXT NOT NULL,
+        detail TEXT NOT NULL DEFAULT '',
+        ledger INTEGER,
+        created_at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS mainnet_shadow_logs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ledger INTEGER NOT NULL,
+        pool_id TEXT NOT NULL,
+        pool_status INTEGER,
+        oracle_status TEXT NOT NULL,
+        account TEXT NOT NULL,
+        hf7 TEXT NOT NULL,
+        would_have_done TEXT NOT NULL,
+        stage1_repay_usdc7 TEXT NOT NULL,
+        stage2_sell_xlm7 TEXT NOT NULL,
+        reason TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -93,6 +155,23 @@ export class KeeperDb {
       label: String(r.label ?? ""),
       createdAt: Number(r.created_at),
     }));
+  }
+
+  removeWatchedAccount(smartAccount: string): void {
+    this.db.prepare("DELETE FROM watched_accounts WHERE smart_account = ?").run(smartAccount);
+  }
+
+  getMeta(key: string): string | null {
+    const row = this.db
+      .prepare("SELECT value FROM keeper_meta WHERE key = ?")
+      .get(key) as { value?: unknown } | undefined;
+    return row?.value !== undefined ? String(row.value) : null;
+  }
+
+  setMeta(key: string, value: string): void {
+    this.db
+      .prepare("INSERT INTO keeper_meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(key, value);
   }
 
   getRecentActions(limit = 20): Array<{
@@ -187,6 +266,171 @@ export class KeeperDb {
       ledger: Number(r.ledger),
       kind: String(r.kind),
       detail: String(r.detail),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  recordMainnetShadow(rec: MainnetShadowLogRecord): void {
+    const stmt = this.db.prepare(`
+      INSERT INTO mainnet_shadow_logs (
+        ledger, pool_id, pool_status, oracle_status, account, hf7,
+        would_have_done, stage1_repay_usdc7, stage2_sell_xlm7, reason, created_at
+      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    stmt.run(
+      rec.ledger,
+      rec.poolId,
+      rec.poolStatus,
+      rec.oracleStatus,
+      rec.account,
+      rec.hf7,
+      rec.wouldHaveDone,
+      rec.stage1RepayUsdc7,
+      rec.stage2SellXlm7,
+      rec.reason,
+      rec.createdAt,
+    );
+  }
+
+  getMainnetShadowLogs(limit = 50): MainnetShadowLogRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM mainnet_shadow_logs ORDER BY id DESC LIMIT ?")
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ledger: Number(r.ledger),
+      poolId: String(r.pool_id),
+      poolStatus: r.pool_status === null || r.pool_status === undefined ? null : Number(r.pool_status),
+      oracleStatus: String(r.oracle_status),
+      account: String(r.account),
+      hf7: String(r.hf7),
+      wouldHaveDone: String(r.would_have_done),
+      stage1RepayUsdc7: String(r.stage1_repay_usdc7),
+      stage2SellXlm7: String(r.stage2_sell_xlm7),
+      reason: String(r.reason),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  recordShadowDecision(rec: {
+    ledger: number;
+    smartAccount: string;
+    hf7: string;
+    triggerHf7: string;
+    wouldHaveDone: string;
+    reason: string;
+    createdAt?: number;
+  }): void {
+    this.db
+      .prepare(
+        `INSERT INTO shadow_logs (ledger, smart_account, hf7, trigger_hf7, would_have_done, reason, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        rec.ledger,
+        rec.smartAccount,
+        rec.hf7,
+        rec.triggerHf7,
+        rec.wouldHaveDone,
+        rec.reason,
+        rec.createdAt ?? Date.now(),
+      );
+  }
+
+  getShadowDecisions(limit = 200): Array<{
+    id: number;
+    ledger: number;
+    smartAccount: string;
+    hf7: string;
+    triggerHf7: string;
+    wouldHaveDone: string;
+    reason: string;
+    createdAt: number;
+  }> {
+    const rows = this.db
+      .prepare("SELECT * FROM shadow_logs ORDER BY id DESC LIMIT ?")
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      ledger: Number(r.ledger),
+      smartAccount: String(r.smart_account),
+      hf7: String(r.hf7),
+      triggerHf7: String(r.trigger_hf7),
+      wouldHaveDone: String(r.would_have_done),
+      reason: String(r.reason),
+      createdAt: Number(r.created_at),
+    }));
+  }
+
+  exportShadowLogsCsv(limit = 500): string {
+    const esc = (v: unknown) => {
+      const s = String(v ?? "");
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+    };
+    const header = "kind,ledger,account,hf7,trigger_or_pool,would_have_done,reason,created_at";
+    const testnetRows = this.getShadowDecisions(limit).map((r) =>
+      [
+        "testnet_shadow",
+        r.ledger,
+        r.smartAccount,
+        r.hf7,
+        r.triggerHf7,
+        r.wouldHaveDone,
+        r.reason,
+        r.createdAt,
+      ]
+        .map(esc)
+        .join(","),
+    );
+    const mainnetRows = this.getMainnetShadowLogs(limit).map((r) =>
+      [
+        "mainnet_shadow",
+        r.ledger,
+        r.account,
+        r.hf7,
+        r.poolId,
+        r.wouldHaveDone,
+        r.reason,
+        r.createdAt,
+      ]
+        .map(esc)
+        .join(","),
+    );
+    return [header, ...testnetRows, ...mainnetRows].join("\n");
+  }
+
+  recordError(err: KeeperErrorRecord): void {
+    this.db
+      .prepare(
+        `INSERT INTO keeper_errors (req_id, scope, message, detail, ledger, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        err.reqId,
+        err.scope,
+        err.message,
+        err.detail ?? "",
+        err.ledger ?? null,
+        err.createdAt,
+      );
+    // Keep table bounded to last 200 entries so long runs stay lightweight while always preserving latest 20+
+    this.db.exec(
+      `DELETE FROM keeper_errors WHERE id NOT IN (SELECT id FROM keeper_errors ORDER BY id DESC LIMIT 200)`,
+    );
+  }
+
+  getRecentErrors(limit = 20): KeeperErrorRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM keeper_errors ORDER BY id DESC LIMIT ?")
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      reqId: String(r.req_id),
+      scope: String(r.scope),
+      message: String(r.message),
+      detail: String(r.detail ?? ""),
+      ledger: r.ledger !== null && r.ledger !== undefined ? Number(r.ledger) : null,
       createdAt: Number(r.created_at),
     }));
   }

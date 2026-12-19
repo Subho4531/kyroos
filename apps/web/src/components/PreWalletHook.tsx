@@ -14,7 +14,53 @@ interface Props {
   showActions?: boolean;
 }
 
-type Preset = "crash32" | "whipsaw" | "thin";
+type Preset = "B" | "C" | "D" | "E" | "G";
+
+const PREVIEW_SCENARIOS: Record<
+  Preset,
+  { label: string; shock: number; reserve: bigint; estCost: bigint; troughScale: number; recovScale: number }
+> = {
+  B: {
+    label: "Scenario B · Reserve-First (-32%)",
+    shock: 32,
+    reserve: 20_000_000_000n,
+    estCost: 50n,
+    troughScale: 100,
+    recovScale: 115,
+  },
+  C: {
+    label: "Scenario C · Stage 2 Unwind ($0 Res.)",
+    shock: 32,
+    reserve: 0n,
+    estCost: 75n,
+    troughScale: 100,
+    recovScale: 112,
+  },
+  D: {
+    label: "Scenario D · Pool On Ice Survival",
+    shock: 28,
+    reserve: 5_000_000_000n,
+    estCost: 80n,
+    troughScale: 100,
+    recovScale: 110,
+  },
+  E: {
+    label: "Scenario E · Thin DEX Slippage Refusal",
+    shock: 30,
+    reserve: 2_500_000_000n,
+    estCost: 604n,
+    troughScale: 100,
+    recovScale: 112,
+  },
+  G: {
+    label: "Scenario G · Dual-Oracle Halt",
+    shock: 35,
+    reserve: 15_000_000_000n,
+    estCost: 50n,
+    troughScale: 100,
+    recovScale: 120,
+  },
+};
 
 export function PreWalletHook({
   busy,
@@ -23,26 +69,27 @@ export function PreWalletHook({
   showActions = true,
 }: Props) {
   const [shockPct, setShockPct] = useState(32);
-  const [preset, setPreset] = useState<Preset>("crash32");
+  const [preset, setPreset] = useState<Preset>("B");
 
   const simResult = useMemo(() => {
+    const sc = PREVIEW_SCENARIOS[preset];
     const startP = 15_360_000_000_000n; // $0.1536
     const troughFactor = BigInt(Math.max(60, 100 - shockPct));
     const troughP = (startP * troughFactor) / 100n;
     const midP = (startP + troughP) / 2n;
-    const recovP = preset === "whipsaw" ? startP : (troughP * 115n) / 100n;
+    const recovP = (troughP * BigInt(sc.recovScale)) / 100n;
     const trajectory = [startP, (startP * 94n) / 100n, midP, troughP, recovP];
 
     const steps = simulateCrashTrajectory({
       totalCapitalUsd7: 100_000_000_000n, // $10,000
-      reserveUsdc7: 20_000_000_000n, // $2,000 Emergency Cash Buffer
+      reserveUsdc7: sc.reserve,
       leverageBps: 26_300n, // 2.63x safe leverage
       cFactor7: 7_500_000n,
       lFactor7: 9_500_000n,
       triggerHf7: 11_500_000n,
       targetHf7: 13_000_000n,
       maxCostBps: 200n,
-      estCostBps: preset === "thin" ? 604n : 50n,
+      estCostBps: sc.estCost,
       priceTrajectory14: trajectory,
     });
     const last = steps[steps.length - 1]!;
@@ -53,8 +100,10 @@ export function PreWalletHook({
     const liquidated = steps.some((s) => s.unprotectedLiquidated);
     const rescued = steps.some((s) => s.kyroosAction.startsWith("STAGE1") || s.kyroosAction.startsWith("STAGE2"));
     const refusedThin = steps.some((s) => s.kyroosAction === "REFUSED_THIN_POOL");
+    const colSoldUsd = Number(last.kyroosColSoldUsd7) / 1e7;
+    const swapFeesUsd = Number(last.kyroosSwapFees7) / 1e7;
 
-    return { kyroosEq, unprotEq, saved, savedPct, liquidated, rescued, refusedThin };
+    return { kyroosEq, unprotEq, saved, savedPct, liquidated, rescued, refusedThin, colSoldUsd, swapFeesUsd };
   }, [shockPct, preset]);
 
   return (
@@ -66,8 +115,7 @@ export function PreWalletHook({
               Nov–Dec 2026 Crash Model ($10,000 Loop)
             </CardTitle>
             <CardDescription className="mt-1 text-xs text-zinc-400">
-              Fixed-point integer simulation across XLM drawdowns from $0.1536 using 2.63x leverage and a $2,000 USDC
-              buffer.
+              Fixed-point integer simulation across Scenarios B, C, D, E, G using 2.63x leverage.
             </CardDescription>
           </div>
           <span className="inline-flex items-center gap-1.5 text-xs text-zinc-400">
@@ -78,51 +126,24 @@ export function PreWalletHook({
 
       <CardContent className="space-y-4">
         <div className="flex flex-wrap gap-2">
-          <Button
-            size="sm"
-            variant={preset === "crash32" ? "secondary" : "outline"}
-            className={
-              preset === "crash32"
-                ? "border-zinc-600 bg-[#25252a] text-zinc-100"
-                : "border-zinc-800 bg-[#141416] text-zinc-400 hover:text-zinc-100"
-            }
-            onClick={() => {
-              setPreset("crash32");
-              setShockPct(32);
-            }}
-          >
-            Nov &apos;26 Crash (-32%)
-          </Button>
-          <Button
-            size="sm"
-            variant={preset === "whipsaw" ? "secondary" : "outline"}
-            className={
-              preset === "whipsaw"
-                ? "border-zinc-600 bg-[#25252a] text-zinc-100"
-                : "border-zinc-800 bg-[#141416] text-zinc-400 hover:text-zinc-100"
-            }
-            onClick={() => {
-              setPreset("whipsaw");
-              setShockPct(15);
-            }}
-          >
-            Whipsaw (-15% &rarr; Rebound)
-          </Button>
-          <Button
-            size="sm"
-            variant={preset === "thin" ? "secondary" : "outline"}
-            className={
-              preset === "thin"
-                ? "border-zinc-600 bg-[#25252a] text-zinc-100"
-                : "border-zinc-800 bg-[#141416] text-zinc-400 hover:text-zinc-100"
-            }
-            onClick={() => {
-              setPreset("thin");
-              setShockPct(30);
-            }}
-          >
-            Thin DEX Pool (Refusal Guard)
-          </Button>
+          {(["B", "C", "D", "E", "G"] as Preset[]).map((id) => (
+            <Button
+              key={id}
+              size="sm"
+              variant={preset === id ? "secondary" : "outline"}
+              className={
+                preset === id
+                  ? "border-zinc-600 bg-[#25252a] text-zinc-100"
+                  : "border-zinc-800 bg-[#141416] text-zinc-400 hover:text-zinc-100"
+              }
+              onClick={() => {
+                setPreset(id);
+                setShockPct(PREVIEW_SCENARIOS[id].shock);
+              }}
+            >
+              {PREVIEW_SCENARIOS[id].label}
+            </Button>
+          ))}
         </div>
 
         <div className="space-y-2.5 border-t border-zinc-800/80 pt-3.5">
@@ -171,7 +192,7 @@ export function PreWalletHook({
               </div>
               <p className="text-xs leading-relaxed text-zinc-400">
                 {simResult.liquidated
-                  ? "Liquidation auctions extract ~5%–10% penalty ($419–$1,011 lost on $10K)."
+                  ? "Auction unwind triggers forced collateral selloff without reserve buffer protection."
                   : "Passive alert models leave borrowers exposed to manual reaction delays."}
               </p>
             </CardContent>
@@ -212,7 +233,7 @@ export function PreWalletHook({
               <p className="text-xs leading-relaxed text-zinc-400">
                 {simResult.refusedThin
                   ? "Stage 1 USDC buffer protects first; Stage 2 refuses >2% DEX slippage automatically."
-                  : "$0 swap fee on initial dip; 64.4% less collateral sold across historical Nov–Dec replay."}
+                  : `$0 swap fee on Stage 1 reserve repay · $${simResult.colSoldUsd.toFixed(0)} collateral unwound · $${simResult.swapFeesUsd.toFixed(2)} est. DEX fee.`}
               </p>
             </CardContent>
           </Card>

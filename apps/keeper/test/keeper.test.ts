@@ -3,6 +3,14 @@ import test from "node:test";
 import { KeeperDb } from "../src/db.ts";
 import { DualRpcPool } from "../src/rpcPool.ts";
 import { KeeperFeedServer } from "../src/server.ts";
+import { scValToNative, xdr, Keypair } from "@stellar/stellar-sdk";
+import { discoverInstalledSmartAccounts } from "../src/executor.ts";
+import { TelegramAlerter } from "../src/alerts.ts";
+import {
+  buildContractDataLedgerKey,
+  collectConfiguredPersistentTargets,
+  runContractTtlJob,
+} from "../src/ttlJob.ts";
 import {
   buildDeterministicActionId,
   computeStaggeredTrigger7,
@@ -70,6 +78,28 @@ test("State machine enforces oracle halt, thin pool refusal, 400M CPU cap, and c
   );
   assert.equal(halted[0]!.nextState, "PAUSED_ORACLE_HALT");
   assert.equal(halted[0]!.shouldAct, false);
+
+  // Missing oracle source -> PAUSED_ORACLE_HALT with OracleUnavailable (never OK)
+  const unavail = evaluateVaultDecisions(
+    [
+      {
+        smartAccount: "CACCOUNT_MISSING",
+        hf7: 10_500_000n,
+        triggerHf7: 11_500_000n,
+        warnMargin7: 500_000n,
+        lastActionLedger: 0,
+        cooldownLedgers: 12,
+        paused: false,
+        estSwapCostBps: 50n,
+        maxCostBps: 200n,
+      },
+    ],
+    { ...baseOracle, pSec14: null, tsSec: null },
+    500,
+  );
+  assert.equal(unavail[0]!.nextState, "PAUSED_ORACLE_HALT");
+  assert.equal(unavail[0]!.reason, "OracleUnavailable");
+  assert.equal(unavail[0]!.shouldAct, false);
 
   // Thin pool refusal + 400M CPU cap + max 2 per ledger
   const d = evaluateVaultDecisions(
@@ -177,4 +207,290 @@ test("KeeperDb SQLite idempotency + local REST feed server", async () => {
   assert.equal(statusJson.watchedAccounts.length, 1);
 
   db.close();
+});
+
+test("KeeperFeedServer enforces Bearer auth, CORS allowlist, and exports shadow logs as JSON/CSV", async () => {
+  const db = new KeeperDb(":memory:");
+  db.recordShadowDecision({
+    ledger: 12345,
+    smartAccount: "CUSER_TEST_1",
+    hf7: "11200000",
+    triggerHf7: "11500000",
+    wouldHaveDone: "PROTECT",
+    reason: "HF <= trigger",
+  });
+  db.recordMainnetShadow({
+    ledger: 66040810,
+    poolId: "CBAKAZUEJBAFA2DCGBRS2WKJT3FNIMJBHTFL76AY7XMAVEINQNNIQWAO",
+    poolStatus: 0,
+    oracleStatus: "OK",
+    account: "POOL_HEARTBEAT",
+    hf7: "NONE",
+    wouldHaveDone: "WATCH",
+    stage1RepayUsdc7: "0",
+    stage2SellXlm7: "0",
+    reason: "Read-only",
+    createdAt: Date.now(),
+  });
+
+  const server = new KeeperFeedServer(
+    db,
+    () => ({
+      running: true,
+      mode: "DRY_RUN",
+      latestLedger: 12345,
+      rpcEndpoint: "https://soroban-testnet.stellar.org",
+      lastRoundMs: 10,
+      uptimeSecs: 1,
+      executionEnabled: false,
+    }),
+    {},
+    { apiToken: "super-secret-token", corsOrigins: ["http://localhost:5173"] },
+  );
+
+  // Unauthenticated POST rejected with 401
+  const unauth = server.dispatch("POST", "/api/accounts", { origin: "http://localhost:5173" });
+  assert.equal(unauth.status, 401);
+  assert.equal(unauth.headers["access-control-allow-origin"], "http://localhost:5173");
+
+  // Bad Bearer token rejected with 401
+  const badAuth = server.dispatch("POST", "/api/protect", {
+    authorization: "Bearer wrong",
+    origin: "http://localhost:5173",
+  });
+  assert.equal(badAuth.status, 401);
+
+  // Disallowed CORS origin rejected with 403 and no allow-origin header
+  const badOrigin = server.dispatch("GET", "/api/status", { origin: "https://evil.example" });
+  assert.equal(badOrigin.status, 403);
+  assert.equal(badOrigin.headers["access-control-allow-origin"], undefined);
+
+  // Valid Bearer passes auth check on dispatch and shadow log exports JSON + CSV
+  assert.equal(server.isAuthorized("Bearer super-secret-token"), true);
+  const jsonExport = server.dispatch("GET", "/api/shadow-logs?format=json");
+  assert.equal(jsonExport.status, 200);
+  const parsedJson = JSON.parse(jsonExport.body) as { testnetShadowLogs: unknown[]; mainnetShadowLogs: unknown[] };
+  assert.equal(parsedJson.testnetShadowLogs.length, 1);
+  assert.equal(parsedJson.mainnetShadowLogs.length, 1);
+
+  const csvExport = server.dispatch("GET", "/api/shadow-logs?format=csv");
+  assert.equal(csvExport.status, 200);
+  assert.ok(csvExport.body.includes("kind,ledger,account,hf7,trigger_or_pool,would_have_done,reason,created_at"));
+  assert.ok(csvExport.body.includes("testnet_shadow,12345,CUSER_TEST_1"));
+  assert.ok(csvExport.body.includes("mainnet_shadow,66040810,POOL_HEARTBEAT"));
+  db.close();
+});
+
+test("discoverInstalledSmartAccounts paginates getEvents and tracks rule ids", async () => {
+  const mkInstalledEvent = (sa: string, ruleId: number, token: string) => ({
+    ledger: 500,
+    pagingToken: token,
+    topic: [
+      xdr.ScVal.scvSymbol("policy_installed").toXDR("base64"),
+      xdr.ScVal.scvString(sa).toXDR("base64"),
+    ],
+    value: xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol("context_rule_id"),
+        val: xdr.ScVal.scvU32(ruleId),
+      }),
+    ]).toXDR("base64"),
+  });
+
+  let callCount = 0;
+  const res = await discoverInstalledSmartAccounts("https://mock.rpc", 100, {
+    pageLimit: 1,
+    fetchImpl: (async () => {
+      callCount += 1;
+      const body =
+        callCount === 1
+          ? { result: { latestLedger: 510, cursor: "cur_1", events: [mkInstalledEvent("CSA_1", 3, "cur_1")] } }
+          : { result: { latestLedger: 512, cursor: "cur_2", events: [mkInstalledEvent("CSA_2", 7, "cur_2")] } };
+      // Second page has events.length === pageLimit (1), so let page 3 terminate cleanly
+      if (callCount === 3) {
+        return new Response(JSON.stringify({ result: { latestLedger: 512, cursor: "cur_2", events: [] } }), { status: 200 });
+      }
+      return new Response(JSON.stringify(body), { status: 200 });
+    }) as typeof fetch,
+  });
+
+  assert.equal(callCount, 3);
+  assert.deepEqual(res.accounts, [
+    { smartAccount: "CSA_1", ruleId: 3 },
+    { smartAccount: "CSA_2", ruleId: 7 },
+  ]);
+  assert.equal(res.nextCursor, "cur_2");
+  void scValToNative;
+});
+
+test("TelegramAlerter sends alerts with deduplication and TTL job computes dry-run extensions", async () => {
+  const sentUrls: string[] = [];
+  const alerter = new TelegramAlerter({
+    botToken: "test-bot-token",
+    chatId: "123456",
+    dedupWindowMs: 60_000,
+    fetchImpl: (async (url: string | URL | Request) => {
+      sentUrls.push(String(url));
+      return new Response("{}", { status: 200 });
+    }) as typeof fetch,
+  });
+
+  const first = await alerter.send({ severity: "ORACLE_HALT", key: "CSA_1", message: "halted" });
+  const dup = await alerter.send({ severity: "ORACLE_HALT", key: "CSA_1", message: "halted" });
+  assert.equal(first.sent, true);
+  assert.equal(dup.sent, false);
+  assert.equal(dup.skippedReason, "deduped");
+  assert.equal(sentUrls.length, 1);
+
+  const ttlRes = await runContractTtlJob({
+    rpcUrl: "https://mock.rpc",
+    latestLedger: 1_000_000,
+    keeperKeypair: Keypair.random(),
+    dryRun: true,
+    thresholdLedgers: 100_000,
+    contracts: [
+      { label: "expiring", contractId: "CEXPIRING" },
+      { label: "healthy", contractId: "CHEALTHY" },
+    ],
+    rpcAdapter: {
+      getInstanceTtl: async (id) => (id === "CEXPIRING" ? 1_050_000 : 1_500_000),
+    },
+  });
+  assert.equal(ttlRes[0]?.action, "DRY_RUN_WOULD_EXTEND");
+  assert.equal(ttlRes[0]?.needsExtend, true);
+  assert.equal(ttlRes[1]?.action, "OK");
+
+  // Persistent entries test: Reserve, Balance, AccountParams, RuleBound, Runtime, AccountRule
+  const sampleSa = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM";
+  const persistentTargets = collectConfiguredPersistentTargets([
+    { smartAccount: sampleSa, ruleId: 2 },
+  ]);
+  assert.ok(persistentTargets.some((t) => t.keyTag === "Reserve(XLM)" && t.storageKind === "persistent"));
+  assert.ok(persistentTargets.some((t) => t.keyTag?.startsWith("AccountParams(") && t.storageKind === "persistent"));
+  assert.ok(persistentTargets.some((t) => t.keyTag?.startsWith("RuleBound(") && t.storageKind === "persistent"));
+  assert.ok(persistentTargets.some((t) => t.keyTag?.startsWith("AccountRule(") && t.storageKind === "persistent"));
+  assert.ok(persistentTargets.some((t) => t.keyTag?.startsWith("Positions(") && t.storageKind === "persistent"));
+
+  // Verify XDR LedgerKey builds for persistent entries
+  const firstKey = buildContractDataLedgerKey(
+    persistentTargets[0]!.contractId,
+    "persistent",
+    persistentTargets[0]!.persistentKey,
+  );
+  assert.equal(firstKey.switch().name, "contractData");
+
+  const extendedTags: string[] = [];
+  const persRes = await runContractTtlJob({
+    rpcUrl: "https://mock.rpc",
+    latestLedger: 1_000_000,
+    keeperKeypair: Keypair.random(),
+    dryRun: false,
+    thresholdLedgers: 100_000,
+    extendToLedgers: 518_400,
+    contracts: persistentTargets.slice(0, 3),
+    rpcAdapter: {
+      getInstanceTtl: async () => null,
+      getPersistentTtl: async (_id, _k, tag) => (tag === "Reserve(XLM)" ? 1_020_000 : 1_500_000),
+      extendTtl: async (_id, _ext, kind, tag) => {
+        extendedTags.push(`${kind}:${tag}`);
+        return "tx_pers_extended";
+      },
+    },
+  });
+  assert.equal(persRes[0]?.storageKind, "persistent");
+  assert.equal(persRes[0]?.action, "EXTENDED");
+  assert.equal(persRes[0]?.txHash, "tx_pers_extended");
+  assert.deepEqual(extendedTags, ["persistent:Reserve(XLM)"]);
+  assert.equal(persRes[1]?.action, "OK");
+});
+
+test("POST /api/simulation/refresh-oracles requires Bearer auth and enforces Testnet-only guard", async () => {
+  const db = new KeeperDb(":memory:");
+  let called = 0;
+  const server = new KeeperFeedServer(
+    db,
+    () => ({
+      running: true,
+      mode: "DRY_RUN",
+      latestLedger: 200,
+      rpcEndpoint: "https://soroban-testnet.stellar.org",
+      lastRoundMs: 5,
+      uptimeSecs: 1,
+    }),
+    {
+      refreshSimulationOracles: async () => {
+        called += 1;
+        return {
+          xlmPrice7: "1174000",
+          usdcPrice7: "10000000",
+          txA: "tx_a_hash",
+          txB: "tx_b_hash",
+        };
+      },
+    },
+    { apiToken: "refresh-test-token", corsOrigins: ["http://127.0.0.1:5173"] },
+  );
+
+  const port = await server.listen(0, "127.0.0.1");
+  try {
+    const unauth = await fetch(`http://127.0.0.1:${port}/api/simulation/refresh-oracles`, { method: "POST" });
+    assert.equal(unauth.status, 401);
+    assert.equal(called, 0);
+
+    const prevNet = process.env.KYROOS_NETWORK;
+    process.env.KYROOS_NETWORK = "mainnet";
+    try {
+      const blockedMainnet = await fetch(`http://127.0.0.1:${port}/api/simulation/refresh-oracles`, {
+        method: "POST",
+        headers: { authorization: "Bearer refresh-test-token" },
+      });
+      assert.equal(blockedMainnet.status, 403);
+      assert.equal(called, 0);
+    } finally {
+      if (prevNet === undefined) delete process.env.KYROOS_NETWORK;
+      else process.env.KYROOS_NETWORK = prevNet;
+    }
+
+    const ok = await fetch(`http://127.0.0.1:${port}/api/simulation/refresh-oracles`, {
+      method: "POST",
+      headers: { authorization: "Bearer refresh-test-token" },
+    });
+    assert.equal(ok.status, 200);
+    assert.ok(ok.headers.get("x-request-id"));
+    const body = (await ok.json()) as { xlmPrice7: string; txA: string; txB: string };
+    assert.equal(body.xlmPrice7, "1174000");
+    assert.equal(body.txA, "tx_a_hash");
+    assert.equal(body.txB, "tx_b_hash");
+    assert.equal(called, 1);
+
+    const diag = await fetch(`http://127.0.0.1:${port}/api/diagnostics`);
+    assert.equal(diag.status, 200);
+    const diagBody = (await diag.json()) as { recentErrors: Array<{ reqId: string; scope: string; message: string }>; errorCount20: number };
+    assert.equal(diagBody.errorCount20, 1);
+    assert.equal(diagBody.recentErrors[0]?.scope, "http.simulation.refresh");
+  } finally {
+    await server.close();
+    db.close();
+  }
+});
+
+test("KeeperDb records bounded last-20 error diagnostics with request IDs", () => {
+  const db = new KeeperDb(":memory:");
+  try {
+    for (let i = 1; i <= 25; i += 1) {
+      db.recordError({
+        reqId: `req-${i}`,
+        scope: "keeper.round",
+        message: `err-${i}`,
+        ledger: 100 + i,
+        createdAt: 1_700_000_000_000 + i,
+      });
+    }
+    const last20 = db.getRecentErrors(20);
+    assert.equal(last20.length, 20);
+    assert.equal(last20[0]?.reqId, "req-25");
+    assert.equal(last20[19]?.reqId, "req-6");
+  } finally {
+    db.close();
+  }
 });

@@ -1,34 +1,41 @@
-import { useCallback, useEffect, useState } from "react";
-import { Activity, ExternalLink, Flame, Layers, Shield, Sliders } from "lucide-react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { ExternalLink, Landmark, Radio, Shield, Vault, Wallet } from "lucide-react";
 import { toast } from "sonner";
 import {
   fetchLiveTestnetSnapshot,
   fetchOnChainKyroosEvents,
+  fetchOracleTickHistory,
+  fetchTokenBalancesAll7,
   type LiveTestnetSnapshot,
   type OnChainKyroosEvent,
+  type OracleHistorySnapshot,
 } from "@kyroos/sdk";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { TRANSLATIONS, type Locale } from "./i18n";
 import { AppSidebar, type NavView } from "./components/AppSidebar";
 import { TopBar } from "./components/TopBar";
-import { HeroBanner } from "./components/HeroBanner";
-import { RightRail } from "./components/RightRail";
-import { PreWalletHook } from "./components/PreWalletHook";
-import { ShieldCommandCenter } from "./components/ShieldCommandCenter";
-import { BlendPositionPanel } from "./components/BlendPositionPanel";
-import { ArmShieldCard } from "./components/ArmShieldCard";
-import { CrashLab } from "./components/CrashLab";
-import { ContractRegistry } from "./components/ContractRegistry";
-import { ActivityFeed } from "./components/ActivityFeed";
 import { TxPreviewModal, type TxPreviewSpec } from "./components/TxPreviewModal";
+
+const LandingPage = lazy(() => import("./components/LandingPage").then((m) => ({ default: m.LandingPage })));
+const OraclePanel = lazy(() => import("./components/OraclePanel").then((m) => ({ default: m.OraclePanel })));
+const PortfolioPanel = lazy(() => import("./components/PortfolioPanel").then((m) => ({ default: m.PortfolioPanel })));
+const VaultPanel = lazy(() => import("./components/VaultPanel").then((m) => ({ default: m.VaultPanel })));
+const GuardPanel = lazy(() => import("./components/GuardPanel").then((m) => ({ default: m.GuardPanel })));
+const DiagnosticsPanel = lazy(() =>
+  import("./components/DiagnosticsPanel").then((m) => ({ default: m.DiagnosticsPanel })),
+);
+const BlendPositionPanel = lazy(() =>
+  import("./components/BlendPositionPanel").then((m) => ({ default: m.BlendPositionPanel })),
+);
+
 import {
   connectExternalStellarWallet,
   createAndFundPasskeyAccount,
   disconnectWallet,
-  fetchHorizonNativeBalance7,
   fundSessionAccount,
   getActivePositionAddress,
+  getActiveSmartAccountAddress,
   loadSavedSession,
   stellarExpertTxUrl,
   type ActiveSession,
@@ -36,24 +43,52 @@ import {
 
 const KEEPER_URL = (import.meta.env.VITE_KEEPER_URL as string | undefined) ?? "http://127.0.0.1:8787";
 
+function loadInitialTheme(): "dark" | "light" {
+  if (typeof window === "undefined") return "dark";
+  return localStorage.getItem("kyroos.theme") === "light" ? "light" : "dark";
+}
+
+function readRouteAppMode(): { inApp: boolean; initialView?: NavView } {
+  if (typeof window === "undefined") return { inApp: false };
+  const path = window.location.pathname;
+  const viewParam = new URLSearchParams(window.location.search).get("view") as NavView | null;
+  const validViews: NavView[] = ["oracle", "portfolio", "vault", "guard", "lend", "diagnostics"];
+  const safeView = viewParam && validViews.includes(viewParam) ? viewParam : undefined;
+  return { inApp: path.startsWith("/app"), initialView: safeView };
+}
+
 export function App() {
+  const initialRoute = readRouteAppMode();
   const [locale, setLocale] = useState<Locale>("en");
-  const [view, setView] = useState<NavView>("shield");
+  const [theme, setTheme] = useState<"dark" | "light">(() => loadInitialTheme());
+  const [inApp, setInApp] = useState<boolean>(initialRoute.inApp);
+  const [view, setView] = useState<NavView>(initialRoute.initialView ?? "oracle");
   const [session, setSession] = useState<ActiveSession>(() => loadSavedSession());
-  const [snapshot, setSnapshot] = useState<LiveTestnetSnapshot | null>(null);
-  const [ownerWalletXlm7, setOwnerWalletXlm7] = useState<bigint | null>(null);
+  const [realSnapshot, setRealSnapshot] = useState<LiveTestnetSnapshot | null>(null);
+  const [simulationSnapshot, setSimulationSnapshot] = useState<LiveTestnetSnapshot | null>(null);
+  const [oracleHistory, setOracleHistory] = useState<OracleHistorySnapshot | null>(null);
+  const [oracleLoading, setOracleLoading] = useState(true);
+  const [balancesAll7, setBalancesAll7] = useState<{ xlm7: bigint; usdc7: bigint; kusdc7: bigint } | null>(null);
   const [recentEvents, setRecentEvents] = useState<OnChainKyroosEvent[]>([]);
   const [keeperOnline, setKeeperOnline] = useState(false);
   const [keeperRoundMs, setKeeperRoundMs] = useState(0);
   const [secsAgo, setSecsAgo] = useState(0);
   const [busyMsg, setBusyMsg] = useState<string | null>(null);
   const [txPreview, setTxPreview] = useState<TxPreviewSpec | null>(null);
-  const [txBusy, setTxBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [showCrashPreview, setShowCrashPreview] = useState(() => !loadSavedSession());
 
   const t = TRANSLATIONS[locale]!;
   const activePositionAddr = getActivePositionAddress(session);
+  const activeSa = getActiveSmartAccountAddress(session);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.remove("dark", "light");
+    root.classList.add(theme);
+    localStorage.setItem("kyroos.theme", theme);
+  }, [theme]);
+
+  const toggleTheme = () => setTheme((prev) => (prev === "dark" ? "light" : "dark"));
 
   const notifySuccess = (text: string, txHash?: string) => {
     toast.success(text, {
@@ -68,18 +103,26 @@ export function App() {
 
   const refreshLive = useCallback(async () => {
     try {
-      const [snap, evs, extBal] = await Promise.all([
-        fetchLiveTestnetSnapshot(activePositionAddr),
+      const [realSnap, simSnap, hist, evs, bals] = await Promise.all([
+        fetchLiveTestnetSnapshot(activePositionAddr, undefined, { simulationMode: false }).catch(() => null),
+        fetchLiveTestnetSnapshot(activePositionAddr, undefined, { simulationMode: true }).catch(() => null),
+        fetchOracleTickHistory().catch(() => null),
         fetchOnChainKyroosEvents(activePositionAddr).catch(() => []),
-        session?.kind === "external" ? fetchHorizonNativeBalance7(session.address) : Promise.resolve(null),
+        activeSa || activePositionAddr
+          ? fetchTokenBalancesAll7((activeSa ?? activePositionAddr)!).catch(() => null)
+          : Promise.resolve(null),
       ]);
-      setSnapshot(snap);
+      if (realSnap) setRealSnapshot(realSnap);
+      if (simSnap) setSimulationSnapshot(simSnap);
+      if (hist) setOracleHistory(hist);
+      setOracleLoading(false);
       setRecentEvents(evs);
-      setOwnerWalletXlm7(extBal);
+      if (bals) setBalancesAll7(bals);
       setSecsAgo(0);
     } catch {
-      // preserve last known snapshot on transient RPC failure
+      setOracleLoading(false);
     }
+
     try {
       const r = await fetch(`${KEEPER_URL}/api/status`);
       if (r.ok) {
@@ -92,7 +135,17 @@ export function App() {
     } catch {
       setKeeperOnline(false);
     }
-  }, [activePositionAddr, session?.kind, session?.address]);
+  }, [activePositionAddr, activeSa]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = readRouteAppMode();
+      setInApp(next.inApp);
+      if (next.initialView) setView(next.initialView);
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     void refreshLive();
@@ -104,13 +157,20 @@ export function App() {
     };
   }, [refreshLive]);
 
+  const launchApp = (targetView: NavView = "oracle") => {
+    setView(targetView);
+    setInApp(true);
+    if (typeof window !== "undefined") {
+      window.history.pushState(null, "", `/app?view=${targetView}`);
+    }
+  };
+
   const handleCreatePasskeyVault = async () => {
-    setBusyMsg("Creating Biometric Passkey + Deploying OZ v0.8.0 Smart Account on Testnet...");
+    setBusyMsg("Creating Biometric Passkey & Deploying Smart Account v0.8.0...");
     try {
       const res = await createAndFundPasskeyAccount("Kyroos Shield");
       setSession(res.session);
-      setShowCrashPreview(false);
-      notifySuccess("Passkey Smart Account deployed & funded with 9,900 Testnet XLM!", res.fundTxHash);
+      notifySuccess("Passkey Smart Account deployed & funded on Testnet!", res.fundTxHash);
       await refreshLive();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
@@ -123,7 +183,6 @@ export function App() {
     try {
       const ext = await connectExternalStellarWallet();
       setSession(ext);
-      setShowCrashPreview(false);
       notifySuccess(`Connected Stellar Wallet ${ext.address.slice(0, 6)}...${ext.address.slice(-4)}`);
       await refreshLive();
     } catch (err) {
@@ -136,7 +195,7 @@ export function App() {
 
   const handleFriendbotTopup = async () => {
     if (!session) return;
-    setBusyMsg("Requesting 9,950 XLM from Stellar Testnet Friendbot...");
+    setBusyMsg("Requesting Testnet XLM from Friendbot...");
     try {
       const hash = await fundSessionAccount(session.address);
       notifySuccess("Friendbot XLM funding confirmed!", hash.length > 20 ? hash : undefined);
@@ -151,35 +210,9 @@ export function App() {
   const handleDisconnect = async () => {
     await disconnectWallet();
     setSession(null);
+    setBalancesAll7(null);
     toast.info("Disconnected session");
   };
-
-  const handlePreviewConfirm = async () => {
-    if (!txPreview) return;
-    setTxBusy(true);
-    try {
-      const fn = txPreview.onConfirm;
-      setTxPreview({
-        ...txPreview,
-        onConfirm: async () => {},
-      });
-      await fn();
-      setTxPreview(null);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-      setTxPreview(null);
-    } finally {
-      setTxBusy(false);
-      setBusyMsg(null);
-    }
-  };
-
-  const wrappedPreview: TxPreviewSpec | null = txPreview
-    ? {
-        ...txPreview,
-        onConfirm: handlePreviewConfirm,
-      }
-    : null;
 
   const copyAddr = (id: string) => {
     void navigator.clipboard?.writeText(id);
@@ -187,15 +220,30 @@ export function App() {
     setTimeout(() => setCopiedId(null), 1500);
   };
 
-  const xlmUsdNum = snapshot ? Number(snapshot.xlmPrice.pMin14) / 1e14 : 0.12;
-
-  const mobileTabs: Array<{ id: NavView; label: string; icon: typeof Shield }> = [
-    { id: "shield", label: t.tabShield, icon: Shield },
-    { id: "position", label: "Position", icon: Layers },
-    { id: "arm", label: t.tabArmRule, icon: Sliders },
-    { id: "lab", label: t.tabCrashLab, icon: Flame },
-    { id: "activity", label: t.tabActivity, icon: Activity },
+  const mobileTabs: Array<{ id: NavView; label: string; icon: typeof Radio }> = [
+    { id: "oracle", label: t.tabOracle, icon: Radio },
+    { id: "portfolio", label: t.tabPortfolio, icon: Wallet },
+    { id: "vault", label: t.tabVault, icon: Vault },
+    { id: "guard", label: t.tabGuard, icon: Shield },
+    { id: "lend", label: t.tabLend, icon: Landmark },
   ];
+
+  if (!inApp) {
+    return (
+      <Suspense fallback={<div className="min-h-screen bg-background p-8 text-xs text-muted-foreground">Loading...</div>}>
+        <LandingPage
+          t={t}
+          locale={locale}
+          onLocaleChange={setLocale}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          snapshot={realSnapshot}
+          keeperOnline={keeperOnline}
+          onLaunchApp={launchApp}
+        />
+      </Suspense>
+    );
+  }
 
   return (
     <SidebarProvider>
@@ -215,10 +263,10 @@ export function App() {
           t={t}
           locale={locale}
           onLocaleChange={setLocale}
+          theme={theme}
+          onToggleTheme={toggleTheme}
           session={session}
-          snapshot={snapshot}
-          ownerWalletXlm7={ownerWalletXlm7}
-          recentEvents={recentEvents}
+          snapshot={realSnapshot}
           keeperOnline={keeperOnline}
           keeperRoundMs={keeperRoundMs}
           secsAgo={secsAgo}
@@ -227,93 +275,48 @@ export function App() {
           onCopy={copyAddr}
           onConnectWallet={() => void handleConnectWallet()}
           onCreatePasskeyVault={() => void handleCreatePasskeyVault()}
+          onOpenDiagnostics={() => setView("diagnostics")}
         />
 
-        <main className="mx-auto flex w-full max-w-[1440px] flex-1 flex-col gap-5 p-4 pb-20 lg:p-6 lg:pb-8 xl:flex-row">
-          {/* Primary Workspace Column */}
-          <div className="min-w-0 flex-1 space-y-5">
-            {busyMsg && (
-              <Alert className="border-emerald-500/30 bg-emerald-500/10 text-zinc-100">
-                <AlertDescription className="flex items-center justify-between text-xs text-emerald-300">
-                  <span>{busyMsg}</span>
-                  <ExternalLink className="size-3.5 opacity-60" />
-                </AlertDescription>
-              </Alert>
-            )}
+        <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 p-4 pb-24 sm:p-6 lg:p-8 lg:pb-10">
+          {busyMsg && (
+            <Alert className="border-emerald-500/30 bg-emerald-500/10">
+              <AlertDescription className="flex items-center justify-between text-xs text-emerald-700 dark:text-emerald-300">
+                <span>{busyMsg}</span>
+                <ExternalLink className="size-3.5 opacity-60" />
+              </AlertDescription>
+            </Alert>
+          )}
 
-            {view === "shield" && (
-              <div className="space-y-5">
-                <HeroBanner
-                  session={session}
-                  busy={Boolean(busyMsg)}
-                  showCrashPreview={showCrashPreview}
-                  onToggleCrashPreview={setShowCrashPreview}
-                  onCreatePasskey={() => void handleCreatePasskeyVault()}
-                  onGoArmRule={() => setView("arm")}
-                  onGoPosition={() => setView("position")}
-                />
-
-                {showCrashPreview && (
-                  <PreWalletHook
-                    busy={Boolean(busyMsg)}
-                    onCreatePasskey={() => void handleCreatePasskeyVault()}
-                    onConnectWallet={() => void handleConnectWallet()}
-                    showActions={!session}
-                  />
-                )}
-
-                <ShieldCommandCenter
-                  t={t}
-                  session={session}
-                  snapshot={snapshot}
-                  recentEvents={recentEvents}
-                  onGoArmRule={() => setView("arm")}
-                  onSessionUpdated={setSession}
-                  onProgress={setBusyMsg}
-                  onRequestPreview={setTxPreview}
-                  onTxSuccess={(msg, hash) => {
-                    notifySuccess(msg, hash);
-                    void refreshLive();
-                  }}
-                />
+          <Suspense
+            fallback={
+              <div className="rounded-lg border border-border bg-card p-6 text-xs text-muted-foreground">
+                Loading view...
               </div>
+            }
+          >
+            {view === "oracle" && (
+              <OraclePanel t={t} history={oracleHistory} loading={oracleLoading} />
             )}
 
-            {view === "position" && (
-              <BlendPositionPanel
-                session={session}
-                snapshot={snapshot}
-                onSessionUpdated={setSession}
-                onProgress={setBusyMsg}
-                onRequestPreview={setTxPreview}
-                onTxSuccess={(msg, hash) => {
-                  notifySuccess(msg, hash);
-                  void refreshLive();
-                }}
-              />
-            )}
-
-            {view === "arm" && (
-              <ArmShieldCard
-                title={t.wizardTitle}
-                signLabel={session?.kind === "external" ? "Wallet Popup" : t.signPasskey}
-                session={session}
-                snapshot={snapshot}
-                onSessionUpdated={setSession}
-                onProgress={setBusyMsg}
-                onRequestPreview={setTxPreview}
-                onTxSuccess={(msg, hash) => {
-                  notifySuccess(msg, hash);
-                  setView("shield");
-                  void refreshLive();
-                }}
-              />
-            )}
-
-            {view === "lab" && (
-              <CrashLab
+            {view === "portfolio" && (
+              <PortfolioPanel
                 t={t}
                 session={session}
+                realSnapshot={realSnapshot}
+                recentEvents={recentEvents}
+              />
+            )}
+
+            {view === "vault" && (
+              <VaultPanel
+                t={t}
+                session={session}
+                balances7={balancesAll7}
+                realSnapshot={realSnapshot}
+                onSessionUpdated={setSession}
+                onProgress={setBusyMsg}
+                onRequestPreview={setTxPreview}
                 onTxSuccess={(msg, hash) => {
                   notifySuccess(msg, hash);
                   void refreshLive();
@@ -321,34 +324,63 @@ export function App() {
               />
             )}
 
-            {view === "registry" && <ContractRegistry />}
-
-            {view === "activity" && (
-              <ActivityFeed
-                title={t.feedTitle}
-                smartAccountFilter={activePositionAddr}
-                xlmUsdPrice={xlmUsdNum}
+            {view === "guard" && (
+              <GuardPanel
+                t={t}
+                session={session}
+                realSnapshot={realSnapshot}
+                simulationSnapshot={simulationSnapshot}
+                simulationGuardStatus={oracleHistory?.simulationGuardStatus ?? null}
+                kusdcBalance7={balancesAll7?.kusdc7 ?? null}
+                recentEvents={recentEvents}
+                keeperOnline={keeperOnline}
+                keeperRoundMs={keeperRoundMs}
+                onSessionUpdated={setSession}
+                onProgress={setBusyMsg}
+                onRequestPreview={setTxPreview}
+                onTxSuccess={(msg, hash) => {
+                  notifySuccess(msg, hash);
+                  void refreshLive();
+                }}
+                onRefreshLive={() => void refreshLive()}
               />
             )}
 
-            <footer className="rounded-lg border border-zinc-800/80 bg-[#141416] px-4 py-3 text-[11px] leading-relaxed text-zinc-500">
-              {t.disclaimer}
-            </footer>
-          </div>
+            {view === "lend" && (
+              <BlendPositionPanel
+                t={t}
+                session={session}
+                realSnapshot={realSnapshot}
+                onSessionUpdated={setSession}
+                onProgress={setBusyMsg}
+                onRequestPreview={setTxPreview}
+                onTxSuccess={(msg, hash) => {
+                  notifySuccess(msg, hash);
+                  void refreshLive();
+                }}
+              />
+            )}
 
-          {/* Right Contextual Rail matching CryptoGraphy layout */}
-          <RightRail
-            snapshot={snapshot}
-            recentEvents={recentEvents}
-            keeperOnline={keeperOnline}
-            keeperRoundMs={keeperRoundMs}
-          />
+            {view === "diagnostics" && (
+              <DiagnosticsPanel
+                t={t}
+                realSnapshot={realSnapshot}
+                oracleHistory={oracleHistory}
+                keeperOnline={keeperOnline}
+                onRefreshLive={() => void refreshLive()}
+              />
+            )}
+          </Suspense>
+
+          <footer className="rounded-lg border border-border bg-card px-4 py-3 text-[11px] leading-relaxed text-muted-foreground">
+            {t.disclaimer}
+          </footer>
         </main>
 
-        {/* Mobile Bottom Navigation */}
+        {/* Mobile 5-Section Navigation */}
         <nav
           aria-label="Mobile Navigation"
-          className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-border bg-[#141416] px-1 py-1.5 md:hidden"
+          className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-border bg-card px-1 py-1.5 md:hidden"
         >
           {mobileTabs.map((item) => {
             const Icon = item.icon;
@@ -359,7 +391,7 @@ export function App() {
                 type="button"
                 onClick={() => setView(item.id)}
                 className={`flex flex-col items-center justify-center gap-0.5 py-1 text-[10px] font-medium ${
-                  active ? "text-zinc-100" : "text-zinc-500"
+                  active ? "text-emerald-600 dark:text-emerald-400" : "text-muted-foreground"
                 }`}
               >
                 <Icon className="size-4" />
@@ -370,9 +402,12 @@ export function App() {
         </nav>
 
         <TxPreviewModal
-          preview={wrappedPreview}
-          busy={txBusy}
-          onClose={() => !txBusy && setTxPreview(null)}
+          preview={txPreview}
+          onClose={() => {
+            setTxPreview(null);
+            setBusyMsg(null);
+          }}
+          onAfterStep={() => void refreshLive()}
         />
       </SidebarInset>
     </SidebarProvider>

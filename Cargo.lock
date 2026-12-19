@@ -1116,11 +1116,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "kusdc-token"
+version = "0.1.0"
+dependencies = [
+ "soroban-sdk",
+]
+
+[[package]]
 name = "kyroos-common"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "soroban-sdk",
+]
+
+[[package]]
+name = "kyroos-demo-oracle"
+version = "0.1.0"
+dependencies = [
+ "kyroos-common",
+ "soroban-sdk",
+]
+
+[[package]]
+name = "kyroos-demo-pool"
+version = "0.1.0"
+dependencies = [
+ "kyroos-common",
  "soroban-sdk",
 ]
 
@@ -1148,7 +1171,10 @@ version = "0.1.0"
 dependencies = [
  "dual-oracle-guard",
  "ed25519-dalek",
+ "kusdc-token",
  "kyroos-common",
+ "kyroos-demo-oracle",
+ "kyroos-demo-pool",
  "kyroos-policy",
  "kyroos-protector",
  "p256",

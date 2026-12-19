@@ -1,4 +1,4 @@
-# DEPLOYMENT.md — 24/7 Testnet Deployment & Hybrid Demo Runbook
+# DEPLOYMENT.md — 24/7 Testnet Deployment & Hybrid Session Runbook
 
 ## 1. Decision: where the keeper lives
 
@@ -60,15 +60,15 @@ UptimeRobot (free) ──► GET https://keeper.<domain>/api/health every 60s �
 
 ```bash
 cd kyroos/deploy/keeper
-docker compose up -d --build
-docker compose ps                 # keeper must show (healthy)
-docker compose logs -f keeper     # expect: SQLite WAL ... (exec=DRY_RUN), ROUND_OK heartbeats
+docker compose --env-file .env.production up -d --build
+docker compose --env-file .env.production ps                 # keeper must show (healthy)
+docker compose --env-file .env.production logs -f keeper     # expect: SQLite WAL ... (exec=DRY_RUN), ROUND_OK heartbeats
 curl https://keeper.<domain>/api/health
 ```
 
 Verify via `/api/status`: `executionEnabled` is `false` in dry-run, `latestLedger` advances every
 round, `xlmPrice.divergenceBps` is sane, and no repeated RPC errors in logs. **Only then** set
-`KEEPER_EXECUTE=true` in `.env.production` and `docker compose up -d` again. Re-check that
+`KEEPER_EXECUTE=true` in `.env.production` and run `docker compose --env-file .env.production up -d` again. Re-check that
 `executionEnabled` becomes `true` and the keeper public key matches your funded account.
 
 Kill-test (Scenario F, live): `docker compose kill keeper` — the container must restart by itself
@@ -108,7 +108,7 @@ If the UI says "keeper offline", the cause is almost always a stale build baked 
   `/api/protect` endpoint is bounded by on-chain policy caps/cooldown. **Never put a Mainnet secret
   in this deployment.**
 
-## 6. Hybrid MVP demo script (≤2 minutes, simulator + real rescue)
+## 6. Hybrid MVP presentation flow (≤2 minutes, simulator + real rescue)
 
 Preflight the night before: keeper deployed with `KEEPER_EXECUTE=true` and funded; web rebuilt with
 the production `VITE_KEEPER_URL`; a passkey vault funded; a Blend position created and borrowed to
@@ -116,8 +116,8 @@ the production `VITE_KEEPER_URL`; a passkey vault funded; a Blend position creat
 
 | Time | Show | Say |
 |---|---|---|
-| 0:00 | Crash Lab, no wallet connected. Drag XLM $0.1536 → $0.1040. | “This is a simulation using the same math as the contracts: the unprotected position gets liquidated; the protected one survives at HF 1.30.” |
-| 0:25 | End-of-replay numbers (~$5,294 protected vs ~$3,896 unprotected per $10k at these settings). | “Reserve-First repay means zero swap fee for the first rescue — that gap is the benefit.” (Label it simulation; quote the settings.) |
+| 0:00 | Landing page (`/`) -> Launch Testnet Workspace (`/app?view=lab`), no wallet connected. Select Scenario B. | "This is a deterministic fixed-point simulation using the same math as the contracts: the unprotected position gets liquidated while Reserve-First repays debt from USDC first." |
+| 0:25 | Compare live computed `End Kyroos Equity`, `Collateral Sold`, and `DEX Fees` footer metrics (`CrashSimulator`). | "Reserve-First avoids selling volatile collateral on the initial dip — label this clearly as fixed-point simulation." |
 | 0:45 | Connect passkey vault → Shield tab: live HF ≈ 1.15, policy armed, oracle strip green. | “Now the real thing: this position is at the trigger, on Testnet, right now.” |
 | 1:15 | Trigger the rescue (keeper acts automatically / Crash Lab protect button). Activity feed + keeper status. | “The keeper submitted `protect()` permissionlessly — the policy, not the keeper, decides what's allowed.” |
 | 1:35 | HF after ≈ 1.30, Stellar Expert tx link, USDC reserve ↓ / debt ↓. | “One real transaction, bounded by the user's own caps, funds never left the user's Smart Account.” |

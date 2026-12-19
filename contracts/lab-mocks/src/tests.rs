@@ -14,7 +14,10 @@ use kyroos_policy::{KyroosAccountParams, KyroosPolicy};
 use kyroos_protector::{KyroosProtector, KyroosProtectorClient, ProtectParams};
 use redstone_sep40_adapter::RedStoneSep40Adapter;
 use soroban_sdk::{
-    testutils::{Address as _, Events, Ledger},
+    testutils::{
+        storage::{Instance as _, Persistent as _},
+        Address as _, Events, Ledger,
+    },
     token::{StellarAssetClient, TokenClient},
     xdr::{
         InvokeContractArgs, Limits, ScVal, SorobanAddressCredentials, SorobanAuthorizationEntry,
@@ -84,7 +87,7 @@ fn setup_fixture<'a>() -> TestFixture<'a> {
             redstone_sep40.clone(),
             600u64,
             200i128,
-            3u32,
+            6u32,
             aliases,
         ),
     );
@@ -102,8 +105,24 @@ fn setup_fixture<'a>() -> TestFixture<'a> {
             30i128,
         ),
     );
-    let swap_adapter = e.register(SwapAdapter, (SwapBackend::MockAmm, amm.clone()));
-    let policy = e.register(KyroosPolicy, ());
+    let swap_adapter = e.register(
+        SwapAdapter,
+        (
+            SwapBackend::SoroswapRouterDirect,
+            amm.clone(),
+            oracle_guard.clone(),
+            500i128,
+        ),
+    );
+    let policy = e.register(
+        KyroosPolicy,
+        (
+            oracle_guard.clone(),
+            admin.clone(),
+            Vec::from_array(&e, [pool.clone()]),
+            Vec::from_array(&e, [swap_adapter.clone()]),
+        ),
+    );
     let protector = e.register(KyroosProtector, (policy.clone(), oracle_guard.clone()));
     let smart_account = e.register(TestSmartAccount, ());
 
@@ -200,8 +219,7 @@ fn setup_fixture<'a>() -> TestFixture<'a> {
         13_800_000,
     );
 
-    // Install KyroosPolicy on zero-signer CallContract context rules for SmartAccount
-    let sa_client = TestSmartAccountClient::new(&e, &smart_account);
+    // Install KyroosPolicy on zero-signer CallContract context rules atomically via KyroosProtector::activate_policy
     let k_params = KyroosAccountParams {
         protector: protector.clone(),
         blend_pool: pool.clone(),
@@ -215,56 +233,26 @@ fn setup_fixture<'a>() -> TestFixture<'a> {
         daily_cap: 100_000_000_000,           // $10,000
         cooldown_ledgers: 12,
     };
-    let val_params: Val = k_params.into_val(&e);
-    let mut policies: Map<Address, Val> = Map::new(&e);
-    policies.set(policy.clone(), val_params);
-    let empty_signers: Vec<Signer> = Vec::new(&e);
-
-    let r_prot = sa_client
-        .add_context_rule(
-            &ContextRuleType::CallContract(protector.clone()),
-            &String::from_str(&e, "protector"),
-            &None,
-            &empty_signers,
-            &policies,
-        )
-        .id;
-    let r_pool = sa_client
-        .add_context_rule(
-            &ContextRuleType::CallContract(pool.clone()),
-            &String::from_str(&e, "blend_pool"),
-            &None,
-            &empty_signers,
-            &policies,
-        )
-        .id;
-    let r_swap = sa_client
-        .add_context_rule(
-            &ContextRuleType::CallContract(swap_adapter.clone()),
-            &String::from_str(&e, "swap_adapter"),
-            &None,
-            &empty_signers,
-            &policies,
-        )
-        .id;
-    let r_xlm = sa_client
-        .add_context_rule(
-            &ContextRuleType::CallContract(xlm.clone()),
-            &String::from_str(&e, "xlm_token"),
-            &None,
-            &empty_signers,
-            &policies,
-        )
-        .id;
-    let r_usdc = sa_client
-        .add_context_rule(
-            &ContextRuleType::CallContract(usdc.clone()),
-            &String::from_str(&e, "usdc_token"),
-            &None,
-            &empty_signers,
-            &policies,
-        )
-        .id;
+    let r_prot = KyroosProtectorClient::new(&e, &protector).activate_policy(
+        &smart_account,
+        &kyroos_protector::KyroosAccountParams {
+            protector: k_params.protector.clone(),
+            blend_pool: k_params.blend_pool.clone(),
+            swap_adapter: k_params.swap_adapter.clone(),
+            collateral_asset: k_params.collateral_asset.clone(),
+            debt_asset: k_params.debt_asset.clone(),
+            trigger_hf_7: k_params.trigger_hf_7,
+            target_hf_7: k_params.target_hf_7,
+            max_cost_bps: k_params.max_cost_bps,
+            max_repay_per_action: k_params.max_repay_per_action,
+            daily_cap: k_params.daily_cap,
+            cooldown_ledgers: k_params.cooldown_ledgers,
+        },
+    );
+    let r_pool = r_prot + 1;
+    let r_swap = r_prot + 2;
+    let r_xlm = r_prot + 3;
+    let r_usdc = r_prot + 4;
 
     TestFixture {
         e,
@@ -361,6 +349,7 @@ fn real_auth_stage1_reserve_first_zero_signer_policy_succeeds() {
         est_cost_bps: 50,
         stage1_hint_7: 0,
         stage2_sell_hint_7: 0,
+        swap_deadline: e.ledger().timestamp() + 300,
     };
 
     // Build expected auth tree for Stage 1 Reserve-First Repay:
@@ -419,6 +408,12 @@ fn real_auth_stage1_reserve_first_zero_signer_policy_succeeds() {
     };
 
     e.set_auths(&[auth_entry]);
+    // Advance ledger timestamp by 15s between auth signing/simulation and execution:
+    // proves Stage 2 SorobanAuthorizedInvocation does not drift on ledger close.
+    e.ledger().with_mut(|l| {
+        l.sequence_number += 3;
+        l.timestamp += 15;
+    });
     let client = KyroosProtectorClient::new(e, &f.protector);
     let res = client.protect(&f.smart_account, &protect_params);
 
@@ -467,6 +462,7 @@ fn regression_blend_on_ice_status3_mode_b_succeeds_while_flash_loan_reverts() {
             est_cost_bps: 50,
             stage1_hint_7: 0,
             stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
         },
     );
     assert!(res.stage1_repaid == 10_000_000_000);
@@ -482,36 +478,48 @@ fn regression_yieldblox_2tick_100x_spike_and_staleness_fail_closed() {
     let guard = DualOracleGuardClient::new(e, &f.oracle_guard);
     let now = e.ledger().timestamp();
 
-    // Case A: 2 poisoned 100x ticks out of 6 on Reflector are trimmed by median/TWAP -> still passes!
+    // Case A: 2 historical middle outliers out of 6 on Reflector are trimmed by median/TWAP while live spot matches -> passes!
     let ref_client = MockSep40OracleClient::new(e, &f.reflector);
     let mut ticks = Vec::new(e);
-    for i in 0..4u64 {
+    ticks.push_back(PriceData {
+        price: 13_800_000_000_000,
+        timestamp: now - 1500,
+    });
+    ticks.push_back(PriceData {
+        price: 1_380_000_000_000_000, // historical 100x spike tick 2
+        timestamp: now - 1200,
+    });
+    ticks.push_back(PriceData {
+        price: 1_380_000_000_000_000, // historical 100x spike tick 3
+        timestamp: now - 900,
+    });
+    for i in 0..3u64 {
         ticks.push_back(PriceData {
             price: 13_800_000_000_000,
-            timestamp: now - (5 - i) * 300,
+            timestamp: now - (2 - i) * 300,
         });
     }
-    ticks.push_back(PriceData {
-        price: 1_380_000_000_000_000, // 100x spike tick 5
-        timestamp: now - 300,
-    });
-    ticks.push_back(PriceData {
-        price: 1_380_000_000_000_000, // 100x spike tick 6
-        timestamp: now,
-    });
     ref_client.set_prices(&Asset::Stellar(f.xlm.clone()), &ticks);
 
     let vp = guard.validate_price(&Asset::Stellar(f.xlm.clone()));
     assert_eq!(vp.p_ref_14, 13_800_000_000_000);
 
-    // Case B: Full 6 ticks poisoned 100x ($106.74 vs $1.06 RedStone) -> OracleDivergence (#1105)
+    // Case B: Active 2 latest poisoned ticks ($106.74 vs $1.06 RedStone) -> fails closed with OracleDivergence (#1105)
     let mut poisoned = Vec::new(e);
-    for i in 0..6u64 {
+    for i in 0..4u64 {
         poisoned.push_back(PriceData {
-            price: 10_674_000_000_000_000,
+            price: 106_000_000_000_000,
             timestamp: now - (5 - i) * 300,
         });
     }
+    poisoned.push_back(PriceData {
+        price: 10_674_000_000_000_000,
+        timestamp: now - 300,
+    });
+    poisoned.push_back(PriceData {
+        price: 10_674_000_000_000_000,
+        timestamp: now,
+    });
     ref_client.set_prices(&Asset::Stellar(f.xlm.clone()), &poisoned);
     let rs_client = MockRedStoneMultiFeedClient::new(e, &f.redstone_raw);
     rs_client.set_feed(&String::from_str(e, "XLM"), &106_000_000, &(now * 1000));
@@ -623,6 +631,7 @@ fn regression_duplicate_action_id_and_cooldown_blocked() {
             est_cost_bps: 50,
             stage1_hint_7: 0,
             stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
         },
     );
 
@@ -636,6 +645,7 @@ fn regression_duplicate_action_id_and_cooldown_blocked() {
             est_cost_bps: 50,
             stage1_hint_7: 0,
             stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
         },
     );
     assert!(dup.is_err());
@@ -650,6 +660,7 @@ fn regression_duplicate_action_id_and_cooldown_blocked() {
             est_cost_bps: 50,
             stage1_hint_7: 0,
             stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
         },
     );
     assert!(cool.is_err());
@@ -734,7 +745,7 @@ fn activate_policy_installs_all_5_rules_atomically() {
 }
 
 #[test]
-fn k01_exploit1_toplevel_swap_usdc_zero_min_out_rejected() {
+fn oracle_floor_toplevel_swap_usdc_zero_min_out_rejected() {
     let f = setup_fixture();
     let e = &f.e;
     e.set_auths(&[]);
@@ -745,7 +756,7 @@ fn k01_exploit1_toplevel_swap_usdc_zero_min_out_rejected() {
         "transfer",
         std::vec![
             to_scval(e, &f.smart_account),
-            to_scval(e, &f.amm),
+            to_scval(e, &f.swap_adapter),
             to_scval(e, full_idle_usdc),
         ],
         std::vec![],
@@ -789,7 +800,70 @@ fn k01_exploit1_toplevel_swap_usdc_zero_min_out_rejected() {
     );
     assert!(
         res.is_err(),
-        "K-01 exploit 1 succeeded: top-level zero-signer swap_exact_in(min_out=0) should be rejected"
+        "Oracle floor defense-in-depth should reject min_out=0 swap even without ActiveExecution"
+    );
+}
+
+#[test]
+fn k01_exploit1_toplevel_swap_passing_oracle_floor_outside_protect_rejected() {
+    let f = setup_fixture();
+    let e = &f.e;
+    e.set_auths(&[]);
+
+    // Drain $3,000 USDC via swap with min_out >= oracle_floor (~21,304 XLM) OUTSIDE protect().
+    // Isolates K-01 ActiveExecution check specifically (oracle floor alone allows this min_out).
+    let full_idle_usdc = 30_000_000_000i128;
+    let valid_min_out = 213_500_000_000i128;
+    let inv_usdc_xfer = fn_inv(
+        &f.usdc,
+        "transfer",
+        std::vec![
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.swap_adapter),
+            to_scval(e, full_idle_usdc),
+        ],
+        std::vec![],
+    );
+    let inv_swap = fn_inv(
+        &f.swap_adapter,
+        "swap_exact_in",
+        std::vec![
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.usdc),
+            to_scval(e, &f.xlm),
+            to_scval(e, full_idle_usdc),
+            to_scval(e, valid_min_out),
+            to_scval(e, 9_999_999_999u64),
+        ],
+        std::vec![inv_usdc_xfer],
+    );
+    let payload = AuthPayload {
+        signers: Map::new(e),
+        context_rule_ids: Vec::from_array(e, [f.rule_swap, f.rule_usdc]),
+    };
+    let entry = SorobanAuthorizationEntry {
+        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+            address: (&f.smart_account).into(),
+            nonce: 1011,
+            signature_expiration_ledger: 2000,
+            signature: to_scval(e, payload),
+        }),
+        root_invocation: inv_swap,
+    };
+    e.set_auths(&[entry]);
+
+    let swap = SwapAdapterClient::new(e, &f.swap_adapter);
+    let res = swap.try_swap_exact_in(
+        &f.smart_account,
+        &f.usdc,
+        &f.xlm,
+        &full_idle_usdc,
+        &valid_min_out,
+        &9_999_999_999u64,
+    );
+    assert!(
+        res.is_err(),
+        "K-01 exploit 1 succeeded: top-level zero-signer swap_exact_in outside protect() must be rejected by ActiveExecution"
     );
 }
 
@@ -912,6 +986,7 @@ fn k02_thin_pool_refusal_keeps_balances_and_persists_event() {
             est_cost_bps: 50,
             stage1_hint_7: 0,
             stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
         },
     );
     let protect_events = e.events().all();
@@ -971,6 +1046,7 @@ fn k02_forced_round2_swap_failure_rolls_back_withdrawn_collateral() {
             est_cost_bps: 50,
             stage1_hint_7: 0,
             stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
         },
     );
     let protect_events = e.events().all();
@@ -993,5 +1069,669 @@ fn k02_forced_round2_swap_failure_rolls_back_withdrawn_collateral() {
             .get(0)
             .unwrap()
             > 0
+    );
+}
+
+#[test]
+fn real_auth_stage2_mode_b_swap_and_repay_zero_signer_policy_succeeds() {
+    let f = setup_fixture();
+    let e = &f.e;
+
+    // Drain USDC so Stage 2 executes immediately under real auth, and deploy RouterDirect SwapAdapter (matching Testnet)
+    let usdc_client = TokenClient::new(e, &f.usdc);
+    let sink = Address::generate(e);
+    usdc_client.transfer(&f.smart_account, &sink, &30_000_000_000i128);
+
+    let router_adapter = e.register(
+        SwapAdapter,
+        (
+            SwapBackend::SoroswapRouterDirect,
+            f.amm.clone(),
+            f.oracle_guard.clone(),
+            500i128,
+        ),
+    );
+    let policy_client = kyroos_policy::KyroosPolicyClient::new(e, &f.policy);
+    policy_client.propose_adapter(&router_adapter, &true);
+    e.ledger()
+        .with_mut(|l| l.timestamp += kyroos_policy::ALLOWLIST_TIMELOCK_SECS);
+    policy_client.execute_adapter(&router_adapter);
+    set_dual_prices(
+        e,
+        &f.reflector,
+        &f.redstone_raw,
+        &f.xlm,
+        &f.usdc,
+        13_800_000_000_000,
+        13_800_000,
+    );
+
+    let sa_client = TestSmartAccountClient::new(e, &f.smart_account);
+    for old_id in [
+        f.rule_protector,
+        f.rule_pool,
+        f.rule_swap,
+        f.rule_xlm,
+        f.rule_usdc,
+    ] {
+        sa_client.remove_context_rule(&old_id);
+    }
+    let params = kyroos_protector::KyroosAccountParams {
+        protector: f.protector.clone(),
+        blend_pool: f.pool.clone(),
+        swap_adapter: router_adapter.clone(),
+        collateral_asset: f.xlm.clone(),
+        debt_asset: f.usdc.clone(),
+        trigger_hf_7: 11_500_000,
+        target_hf_7: 13_000_000,
+        max_cost_bps: 200,
+        max_repay_per_action: 50_000_000_000,
+        daily_cap: 100_000_000_000,
+        cooldown_ledgers: 12,
+    };
+    let r2_prot =
+        KyroosProtectorClient::new(e, &f.protector).activate_policy(&f.smart_account, &params);
+    let r2_pool = r2_prot + 1;
+    let r2_swap = r2_prot + 2;
+    let r2_xlm = r2_prot + 3;
+    let r2_usdc = r2_prot + 4;
+
+    // Now clear mock_all_auths and run REAL zero-signer auth across all 5 rules!
+    e.set_auths(&[]);
+    let sell_amt: i128 = 120_000_000_000;
+    let min_out: i128 = 16_228_800_000;
+    let deadline: u64 = e.ledger().timestamp() + 300;
+    let amt_in_fee = sell_amt * 9_970;
+    let repay_amt: i128 =
+        (amt_in_fee * 138_000_000_000_000) / (1_000_000_000_000_000 * 10_000 + amt_in_fee);
+
+    let protect_params = ProtectParams {
+        action_id: BytesN::from_array(e, &[33u8; 32]),
+        context_rule_id: r2_prot,
+        max_rounds: 1,
+        est_cost_bps: 50,
+        stage1_hint_7: 0,
+        stage2_sell_hint_7: sell_amt,
+        swap_deadline: deadline,
+    };
+
+    let mut w_reqs = Vec::new(e);
+    w_reqs.push_back(Request {
+        address: f.xlm.clone(),
+        amount: sell_amt,
+        request_type: RequestType::WithdrawCollateral as u32,
+    });
+    let mut r_reqs = Vec::new(e);
+    r_reqs.push_back(Request {
+        address: f.usdc.clone(),
+        amount: repay_amt,
+        request_type: RequestType::Repay as u32,
+    });
+
+    let inv_withdraw = fn_inv(
+        &f.pool,
+        "submit",
+        std::vec![
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.smart_account),
+            to_scval(e, w_reqs),
+        ],
+        std::vec![],
+    );
+    let inv_xlm_xfer = fn_inv(
+        &f.xlm,
+        "transfer",
+        std::vec![
+            to_scval(e, &f.smart_account),
+            to_scval(e, &router_adapter),
+            to_scval(e, sell_amt),
+        ],
+        std::vec![],
+    );
+    let inv_swap = fn_inv(
+        &router_adapter,
+        "swap_exact_in",
+        std::vec![
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.xlm),
+            to_scval(e, &f.usdc),
+            to_scval(e, sell_amt),
+            to_scval(e, min_out),
+            to_scval(e, deadline),
+        ],
+        std::vec![inv_xlm_xfer],
+    );
+    let inv_usdc_xfer = fn_inv(
+        &f.usdc,
+        "transfer",
+        std::vec![
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.pool),
+            to_scval(e, repay_amt),
+        ],
+        std::vec![],
+    );
+    let inv_repay = fn_inv(
+        &f.pool,
+        "submit",
+        std::vec![
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.smart_account),
+            to_scval(e, &f.smart_account),
+            to_scval(e, r_reqs),
+        ],
+        std::vec![inv_usdc_xfer],
+    );
+    let inv_protect = fn_inv(
+        &f.protector,
+        "protect",
+        std::vec![to_scval(e, &f.smart_account), to_scval(e, &protect_params)],
+        std::vec![inv_withdraw, inv_swap, inv_repay],
+    );
+
+    let payload = AuthPayload {
+        signers: Map::new(e),
+        context_rule_ids: Vec::from_array(e, [r2_prot, r2_pool, r2_swap, r2_xlm, r2_pool, r2_usdc]),
+    };
+    let auth_entry = SorobanAuthorizationEntry {
+        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+            address: (&f.smart_account).into(),
+            nonce: 555,
+            signature_expiration_ledger: 2000,
+            signature: to_scval(e, payload),
+        }),
+        root_invocation: inv_protect,
+    };
+    e.set_auths(&[auth_entry]);
+
+    let client = KyroosProtectorClient::new(e, &f.protector);
+    let res = client.protect(&f.smart_account, &protect_params);
+    assert_eq!(res.stage1_repaid, 0);
+    assert_eq!(res.stage2_swapped_col, sell_amt);
+    assert_eq!(res.stage2_repaid, repay_amt);
+    assert!(res.hf_after_7 > res.hf_before_7);
+    assert!(!res.refused);
+}
+
+#[test]
+fn security_k2_44452_oracle_getters_never_extend_persistent_ttl() {
+    let f = setup_fixture();
+    let e = &f.e;
+    let xlm_asset = Asset::Stellar(f.xlm.clone());
+
+    let guard = DualOracleGuardClient::new(e, &f.oracle_guard);
+    let _ = guard.validate_price(&xlm_asset);
+
+    let rs_client = redstone_sep40_adapter::RedStoneSep40AdapterClient::new(e, &f.redstone_sep40);
+    let p = rs_client.lastprice(&xlm_asset).unwrap();
+    assert!(p.price > 0);
+
+    e.as_contract(&f.oracle_guard, || {
+        let initial_ttl = e.storage().instance().get_ttl();
+        e.ledger().with_mut(|l| l.sequence_number += 50);
+        let _ = DualOracleGuard::validate_price(e.clone(), xlm_asset.clone());
+        let after_ttl = e.storage().instance().get_ttl();
+        assert!(
+            after_ttl <= initial_ttl,
+            "K2 #44452 violation: validate_price getter extended TTL (before={initial_ttl}, after={after_ttl})"
+        );
+    });
+}
+
+#[test]
+fn security_persistent_policy_ttl_extended_30_days() {
+    let f = setup_fixture();
+    let e = &f.e;
+    let runtime_ttl = e.as_contract(&f.policy, || {
+        e.storage()
+            .persistent()
+            .get_ttl(&kyroos_policy::PolicyStorageKey::Runtime(
+                f.smart_account.clone(),
+            ))
+    });
+    assert!(
+        runtime_ttl >= kyroos_policy::POLICY_EXTEND_AMOUNT - 1,
+        "Expected >= 30d persistent TTL ({}), got {runtime_ttl}",
+        kyroos_policy::POLICY_EXTEND_AMOUNT
+    );
+}
+
+#[test]
+fn security_ttl_extended_for_params_rule_and_protector_after_protect() {
+    let f = setup_fixture();
+    let e = &f.e;
+
+    // Advance ledger by > 1 day so persistent entries drop below POLICY_TTL_THRESHOLD
+    e.ledger().with_mut(|l| {
+        l.sequence_number += 20_000;
+        l.timestamp += 100_000;
+    });
+    set_dual_prices(
+        e,
+        &f.reflector,
+        &f.redstone_raw,
+        &f.xlm,
+        &f.usdc,
+        13_800_000_000_000,
+        13_800_000,
+    );
+
+    let client = KyroosProtectorClient::new(e, &f.protector);
+    let _ = client.protect(
+        &f.smart_account,
+        &ProtectParams {
+            action_id: BytesN::from_array(e, &[88u8; 32]),
+            context_rule_id: f.rule_protector,
+            max_rounds: 3,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
+        },
+    );
+
+    let min_expected = kyroos_policy::POLICY_EXTEND_AMOUNT - 1;
+    let (params_ttl, rule_ttl, runtime_ttl) = e.as_contract(&f.policy, || {
+        (
+            e.storage()
+                .persistent()
+                .get_ttl(&kyroos_policy::PolicyStorageKey::AccountParams(
+                    f.smart_account.clone(),
+                )),
+            e.storage()
+                .persistent()
+                .get_ttl(&kyroos_policy::PolicyStorageKey::RuleBound(
+                    f.smart_account.clone(),
+                    f.rule_protector,
+                )),
+            e.storage()
+                .persistent()
+                .get_ttl(&kyroos_policy::PolicyStorageKey::Runtime(
+                    f.smart_account.clone(),
+                )),
+        )
+    });
+    assert!(
+        params_ttl >= min_expected,
+        "AccountParams TTL stale: {params_ttl}"
+    );
+    assert!(rule_ttl >= min_expected, "RuleBound TTL stale: {rule_ttl}");
+    assert!(
+        runtime_ttl >= min_expected,
+        "Runtime TTL stale: {runtime_ttl}"
+    );
+
+    let protector_rule_ttl = e.as_contract(&f.protector, || {
+        e.storage()
+            .persistent()
+            .get_ttl(&kyroos_protector::ProtectorKey::AccountRule(
+                f.smart_account.clone(),
+            ))
+    });
+    assert!(
+        protector_rule_ttl >= min_expected,
+        "Protector AccountRule TTL stale: {protector_rule_ttl}"
+    );
+}
+
+#[test]
+fn measure_protect_soroban_cpu_memory_and_footprint() {
+    extern crate std;
+
+    // 1. Measure Stage 1 Reserve-First protect()
+    let f1 = setup_fixture();
+    f1.e.cost_estimate().budget().reset_default();
+    f1.e.cost_estimate().budget().reset_unlimited();
+    let c1 = KyroosProtectorClient::new(&f1.e, &f1.protector);
+    let cpu_before_1 = f1.e.cost_estimate().budget().cpu_instruction_cost();
+    let mem_before_1 = f1.e.cost_estimate().budget().memory_bytes_cost();
+    let res1 = c1.protect(
+        &f1.smart_account,
+        &ProtectParams {
+            action_id: BytesN::from_array(&f1.e, &[71u8; 32]),
+            context_rule_id: f1.rule_protector,
+            max_rounds: 5,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: f1.e.ledger().timestamp() + 300,
+        },
+    );
+    let cpu_stage1 = f1.e.cost_estimate().budget().cpu_instruction_cost() - cpu_before_1;
+    let mem_stage1 = f1.e.cost_estimate().budget().memory_bytes_cost() - mem_before_1;
+    let res_s1 = f1.e.cost_estimate().resources();
+    assert!(res1.stage1_repaid > 0);
+    std::println!(
+        "[RESOURCE-STAGE1] cpu_insns={cpu_stage1} mem_bytes={mem_stage1} instructions={} read_entries={} write_entries={} read_bytes={} write_bytes={}",
+        res_s1.instructions,
+        res_s1.disk_read_entries,
+        res_s1.write_entries,
+        res_s1.disk_read_bytes,
+        res_s1.write_bytes
+    );
+
+    // 2. Measure Stage 2 Mode B Withdraw-Swap-Repay protect()
+    let f2 = setup_fixture();
+    let usdc_client = TokenClient::new(&f2.e, &f2.usdc);
+    let sink = Address::generate(&f2.e);
+    usdc_client.transfer(&f2.smart_account, &sink, &30_000_000_000i128);
+    f2.e.cost_estimate().budget().reset_unlimited();
+    let c2 = KyroosProtectorClient::new(&f2.e, &f2.protector);
+    let cpu_before_2 = f2.e.cost_estimate().budget().cpu_instruction_cost();
+    let mem_before_2 = f2.e.cost_estimate().budget().memory_bytes_cost();
+    let res2 = c2.protect(
+        &f2.smart_account,
+        &ProtectParams {
+            action_id: BytesN::from_array(&f2.e, &[72u8; 32]),
+            context_rule_id: f2.rule_protector,
+            max_rounds: 5,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: f2.e.ledger().timestamp() + 300,
+        },
+    );
+    let cpu_stage2 = f2.e.cost_estimate().budget().cpu_instruction_cost() - cpu_before_2;
+    let mem_stage2 = f2.e.cost_estimate().budget().memory_bytes_cost() - mem_before_2;
+    let res_s2 = f2.e.cost_estimate().resources();
+    assert!(res2.stage2_repaid > 0);
+    std::println!(
+        "[RESOURCE-STAGE2] cpu_insns={cpu_stage2} mem_bytes={mem_stage2} instructions={} read_entries={} write_entries={} read_bytes={} write_bytes={}",
+        res_s2.instructions,
+        res_s2.disk_read_entries,
+        res_s2.write_entries,
+        res_s2.disk_read_bytes,
+        res_s2.write_bytes
+    );
+
+    assert!(cpu_stage1 < 100_000_000, "Stage 1 exceeded 100M CPU limit");
+    assert!(cpu_stage2 < 100_000_000, "Stage 2 exceeded 100M CPU limit");
+}
+
+#[test]
+fn protect_stage1_and_stage2_against_kyroos_demo_pool_succeeds() {
+    use kusdc_token::{KusdcToken, KusdcTokenClient};
+    use kyroos_demo_oracle::{KyroosDemoOracle, KyroosDemoOracleClient};
+    use kyroos_demo_pool::{KyroosDemoPool, KyroosDemoPoolClient};
+    use soroban_sdk::token::StellarAssetClient;
+
+    let e = Env::default();
+    e.mock_all_auths();
+    e.cost_estimate().budget().reset_unlimited();
+    e.ledger().with_mut(|l| {
+        l.sequence_number = 1000;
+        l.timestamp = 1_750_000_000;
+    });
+
+    let admin = Address::generate(&e);
+    let lender = Address::generate(&e);
+    let borrow_sink = Address::generate(&e);
+
+    let xlm_sac = e.register_stellar_asset_contract_v2(admin.clone());
+    let xlm = xlm_sac.address();
+    let kusdc = e.register(
+        KusdcToken,
+        (
+            admin.clone(),
+            String::from_str(&e, "Kyroos Demo USD"),
+            String::from_str(&e, "kUSDC"),
+            7u32,
+        ),
+    );
+
+    let demo_oracle_a = e.register(
+        KyroosDemoOracle,
+        (admin.clone(), xlm.clone(), kusdc.clone()),
+    );
+    let demo_oracle_b = e.register(
+        KyroosDemoOracle,
+        (admin.clone(), xlm.clone(), kusdc.clone()),
+    );
+
+    let oracle_a_client = KyroosDemoOracleClient::new(&e, &demo_oracle_a);
+    let oracle_b_client = KyroosDemoOracleClient::new(&e, &demo_oracle_b);
+    // Start safe at $0.20 XLM / $1.00 kUSDC with 6 staggered ticks on both demo oracles
+    oracle_a_client.seed_ticks(&2_000_000, &10_000_000, &6);
+    oracle_b_client.seed_ticks(&2_000_000, &10_000_000, &6);
+
+    let demo_guard = e.register(
+        DualOracleGuard,
+        (
+            demo_oracle_a.clone(),
+            demo_oracle_b.clone(),
+            21_600u64,
+            300i128,
+            6u32,
+            Map::<Address, Asset>::new(&e),
+        ),
+    );
+
+    let demo_pool = e.register(
+        KyroosDemoPool,
+        (
+            admin.clone(),
+            demo_oracle_a.clone(),
+            xlm.clone(),
+            kusdc.clone(),
+        ),
+    );
+    let amm = e.register(
+        MockAmm,
+        (
+            xlm.clone(),
+            kusdc.clone(),
+            10_000_000_000_000i128,
+            2_000_000_000_000i128,
+            30i128,
+        ),
+    );
+    let swap_adapter = e.register(
+        SwapAdapter,
+        (
+            SwapBackend::SoroswapRouterDirect,
+            amm.clone(),
+            demo_guard.clone(),
+            200i128,
+        ),
+    );
+    let policy = e.register(
+        KyroosPolicy,
+        (
+            demo_guard.clone(),
+            admin.clone(),
+            Vec::from_array(&e, [demo_pool.clone()]),
+            Vec::from_array(&e, [swap_adapter.clone()]),
+        ),
+    );
+    let protector = e.register(KyroosProtector, (policy.clone(), demo_guard.clone()));
+    let smart_account = e.register(TestSmartAccount, ());
+
+    // Fund XLM + kUSDC balances cleanly
+    let xlm_admin = StellarAssetClient::new(&e, &xlm);
+    xlm_admin.mint(&smart_account, &2_000_000_000_000); // 200,000 XLM
+    xlm_admin.mint(&amm, &10_000_000_000_000);
+
+    let kusdc_client = KusdcTokenClient::new(&e, &kusdc);
+    kusdc_client.mint(&lender, &500_000_000_000); // $50,000 pool liquidity
+    kusdc_client.mint(&amm, &5_000_000_000_000);
+    // Reserve buffer obtained via KusdcToken::faucet ($1,000 = 10_000_000_000 stroops)
+    kusdc_client.faucet(&smart_account, &10_000_000_000);
+
+    // Seed KyroosDemoPool kUSDC lending liquidity
+    let demo_pool_client = KyroosDemoPoolClient::new(&e, &demo_pool);
+    demo_pool_client.submit(
+        &lender,
+        &lender,
+        &lender,
+        &Vec::from_array(
+            &e,
+            [Request {
+                address: kusdc.clone(),
+                amount: 500_000_000_000,
+                request_type: RequestType::Supply as u32,
+            }],
+        ),
+    );
+
+    // User supplies 160,000 XLM collateral and borrows 14,000 kUSDC at $0.20/XLM
+    demo_pool_client.submit(
+        &smart_account,
+        &smart_account,
+        &smart_account,
+        &Vec::from_array(
+            &e,
+            [
+                Request {
+                    address: xlm.clone(),
+                    amount: 1_600_000_000_000,
+                    request_type: RequestType::SupplyCollateral as u32,
+                },
+                Request {
+                    address: kusdc.clone(),
+                    amount: 140_000_000_000,
+                    request_type: RequestType::Borrow as u32,
+                },
+            ],
+        ),
+    );
+    // Spend borrowed proceeds so only the $1,000 faucet reserve stays in SmartAccount
+    TokenClient::new(&e, &kusdc).transfer(&smart_account, &borrow_sink, &140_000_000_000);
+
+    // Arm Kavach protection policy via activate_policy
+    let protector_client = KyroosProtectorClient::new(&e, &protector);
+    let rule_protector = protector_client.activate_policy(
+        &smart_account,
+        &kyroos_protector::KyroosAccountParams {
+            protector: protector.clone(),
+            blend_pool: demo_pool.clone(),
+            swap_adapter: swap_adapter.clone(),
+            collateral_asset: xlm.clone(),
+            debt_asset: kusdc.clone(),
+            trigger_hf_7: 11_500_000,
+            target_hf_7: 13_000_000,
+            max_cost_bps: 200,
+            max_repay_per_action: 50_000_000_000,
+            daily_cap: 100_000_000_000,
+            cooldown_ledgers: 12,
+        },
+    );
+
+    // Gradual crash on BOTH demo oracles (16 steps total -> trims top 2 outliers -> exact $0.138 TWAP)
+    let steps = [
+        1_750_000i128,
+        1_550_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+        1_380_000,
+    ];
+    for p in steps {
+        e.ledger().with_mut(|l| {
+            l.sequence_number += 60;
+            l.timestamp += 300;
+        });
+        oracle_a_client.set_prices(&p, &10_000_000);
+        oracle_b_client.set_prices(&p, &10_000_000);
+    }
+    // Reflect crashed price in MockAmm reserves ($0.138/XLM, deep enough for <200 bps Stage 2 unwind)
+    crate::MockAmmClient::new(&e, &amm).set_reserves(&100_000_000_000_000, &13_800_000_000_000);
+
+    let cpu_before = e.cost_estimate().budget().cpu_instruction_cost();
+    let mem_before = e.cost_estimate().budget().memory_bytes_cost();
+
+    // Execute protect() against KyroosDemoPool: Stage 1 (Reserve-First) + Stage 2 (Mode B Swap)
+    let res = protector_client.protect(
+        &smart_account,
+        &ProtectParams {
+            action_id: BytesN::from_array(&e, &[44u8; 32]),
+            context_rule_id: rule_protector,
+            max_rounds: 5,
+            est_cost_bps: 50,
+            stage1_hint_7: 0,
+            stage2_sell_hint_7: 0,
+            swap_deadline: e.ledger().timestamp() + 300,
+        },
+    );
+    let cpu_delta = e.cost_estimate().budget().cpu_instruction_cost() - cpu_before;
+    let mem_delta = e.cost_estimate().budget().memory_bytes_cost() - mem_before;
+    std::println!("[DEMO-POOL-PROTECT] cpu_delta={cpu_delta} mem_delta={mem_delta} res={res:?}");
+    assert!(
+        cpu_delta < 100_000_000,
+        "DemoPool protect exceeded 100M CPU limit"
+    );
+
+    assert!(res.hf_before_7 < 11_500_000);
+    assert_eq!(res.stage1_repaid, 10_000_000_000); // $1,000 reserve fully used first
+    assert!(res.stage2_swapped_col > 0);
+    assert!(res.stage2_repaid > 0);
+    assert!(res.hf_after_7 >= 12_999_990);
+    assert!(!res.partial);
+
+    let final_pos = demo_pool_client.get_positions(&smart_account);
+    assert_eq!(
+        final_pos.collateral.get(0).unwrap(),
+        1_600_000_000_000 - res.stage2_swapped_col
+    );
+    assert!(final_pos.liabilities.get(1).unwrap() < 140_000_000_000);
+}
+
+#[test]
+fn real_auth_zero_signer_distant_expiration_ledger_accepted_by_sa_while_swap_deadline_enforced() {
+    use kyroos_protector::ProtectorError;
+
+    let f = setup_fixture();
+    let e = &f.e;
+    e.set_auths(&[]);
+
+    let now = e.ledger().timestamp();
+    let aid_far = BytesN::from_array(e, &[77u8; 32]);
+    let p_too_far = ProtectParams {
+        action_id: aid_far,
+        context_rule_id: f.rule_protector,
+        max_rounds: 3,
+        est_cost_bps: 50,
+        stage1_hint_7: 0,
+        stage2_sell_hint_7: 0,
+        swap_deadline: now + 900, // > MAX_SWAP_DEADLINE_WINDOW_SECS (600)
+    };
+    let inv = fn_inv(
+        &f.protector,
+        "protect",
+        std::vec![to_scval(e, &f.smart_account), to_scval(e, &p_too_far)],
+        std::vec![],
+    );
+    let payload = AuthPayload {
+        signers: Map::new(e), // ZERO signers: caller chooses signature_expiration_ledger freely
+        context_rule_ids: Vec::from_array(e, [f.rule_protector]),
+    };
+    // Prove SmartAccount zero-signer auth accepts an arbitrary distant signature_expiration_ledger
+    // (+500_000 ledgers / ~29 days within Soroban max_live_until_ledger), so protect() must enforce
+    // params.swap_deadline on-chain instead.
+    let distant_exp = e.ledger().sequence() + 500_000;
+    let auth_entry = SorobanAuthorizationEntry {
+        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+            address: (&f.smart_account).into(),
+            nonce: 9001,
+            signature_expiration_ledger: distant_exp,
+            signature: to_scval(e, payload),
+        }),
+        root_invocation: inv,
+    };
+    e.set_auths(&[auth_entry]);
+    let client = KyroosProtectorClient::new(e, &f.protector);
+    assert_eq!(
+        client.try_protect(&f.smart_account, &p_too_far),
+        Err(Ok(ProtectorError::SwapDeadlineTooFar))
     );
 }

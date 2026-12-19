@@ -1,0 +1,205 @@
+{
+  "startedAt": "2026-12-18T08:35:02.101Z",
+  "keeperInitialStatus": {
+    "running": true,
+    "mode": "LIVE",
+    "latestLedger": 6311844,
+    "rpcEndpoint": "https://soroban-testnet.stellar.org",
+    "lastRoundMs": 23298,
+    "uptimeSecs": 23,
+    "keeperPublicKey": "GDEUWH5KSWBPO5SEEBUX4XUJUAQ5EA76LJZFWRL7T4RGO6FSCJ6MUBSW",
+    "executionEnabled": true,
+    "simulationCrashPaused": false,
+    "watchedCount": 3,
+    "contracts": {
+      "redstoneSep40Adapter": "CCV3CLXAT5KMKXWNCETEA3ISTLS7Y32PODDZUJ4L3O7HOUXM4VBOQBEF",
+      "dualOracleGuard": "CCHRNP3KGTZGB2VPRXXI6NJ2M2PVBDIYAYTL6J5DCE5D4JLHGPFFSXER",
+      "swapAdapter": "CBOVU5ALIS6MDILSQVOYQ2VHAE5VJANOGQ6CMT5VMF3RYDGWKPZXQGGF",
+      "kyroosPolicy": "CADNNOFQE7JD5FQIIUGPB22S4ASTUAAVAAN7BACT7K5JUBMQH57YFAGK",
+      "kyroosProtector": "CBFCPY3DTGMKCKYEFEOAQMAVROKE44BTSCZ2YPM7GXLW2XFCEQL5XZ4Q",
+      "simulationOracleA": "CBOLLTK3Y4NGWSOXHZI6UD5UD32N44KJWQA3Z5RLMTTL22NWF4YN3SFD",
+      "simulationOracleB": "CB2RLYLC7OEJJ6SOKFDWOIIFJ4O42EV3SKYDUWD7FFIEIAT5XJA35R36",
+      "simulationDualOracleGuard": "CBLYJ36IKBXJYMXBORAOAEJCJJED6V2ESP4OUZJ473MK3DLT7GZDLELK",
+      "simulationPool": "CCSPLVYGT57Y7BCNXXXBG4TRPXS73DC4AMUKNXGYT62KWSBWUWLRLCAG",
+      "simulationSwapAdapter": "CCTSGAMJOYUSBQY22SFV6WU2UWF2HPVQFQBX7MHAVGID7ZWSIUQGC2LU",
+      "simulationKyroosPolicy": "CBN2SORHZVUCL4VSBPIRHDBUV2TJH7LGRBCXRZOWIX52GM4MT63VQ7QC",
+      "simulationKyroosProtector": "CCBCBX7HWLXK73PIZZBA22HL4GNEZKL4NHDEGRUTNC72JOLNVHIET6KA",
+      "keeperPublicKey": "GDEUWH5KSWBPO5SEEBUX4XUJUAQ5EA76LJZFWRL7T4RGO6FSCJ6MUBSW",
+      "deployedAt": "2026-12-17T19:16:05.976Z"
+    },
+    "xlmPrice": {
+      "reflectorUsd": "0.1206",
+      "redstoneUsd": "0.1206",
+      "divergenceBps": 0,
+      "status": "UNAVAILABLE"
+    },
+    "vaults": [
+      {
+        "smartAccount": "CD674ICEB77AMS5H2TXSS654P767WAKL4CYZHD4FRIRJTNQA36WPY27N",
+        "ledger": 6311844,
+        "hf7": "15000954",
+        "state": "PAUSED_ORACLE_HALT",
+        "pRef14": "12061820000000",
+        "pSec14": "12061820000000",
+        "timestamp": 1797582886803
+      },
+      {
+        "smartAccount": "CDBXOIXF3AMACREEBC3TP33QKIPFT76FJJGWIEU5HJP2TPBGVL54LTBO",
+        "ledger": 6311844,
+        "hf7": "999000000",
+        "state": "WATCH",
+        "pRef14": "12061820000000",
+        "pSec14": "12061820000000",
+        "timestamp": 1797582884816
+      },
+      {
+        "smartAccount": "CCML4SZOEWSMX4NRPWVXUY55OUMPCBJ77KJO4YE7LF6K53SV3KOIKLJS",
+        "ledger": 6311844,
+        "hf7": "999000000",
+        "state": "WATCH",
+        "pRef14": "12061820000000",
+        "pSec14": "12061820000000",
+        "timestamp": 1797582883264
+      }
+    ],
+    "watchedAccounts": [
+      {
+        "smartAccount": "CCML4SZOEWSMX4NRPWVXUY55OUMPCBJ77KJO4YE7LF6K53SV3KOIKLJS",
+        "ruleId": 5,
+        "label": "Auto-discovered",
+        "createdAt": 1797582880156
+      },
+      {
+        "smartAccount": "CDBXOIXF3AMACREEBC3TP33QKIPFT76FJJGWIEU5HJP2TPBGVL54LTBO",
+        "ruleId": 5,
+        "label": "Auto-discovered",
+        "createdAt": 1797582880154
+      },
+      {
+        "smartAccount": "CD674ICEB77AMS5H2TXSS654P767WAKL4CYZHD4FRIRJTNQA36WPY27N",
+        "ruleId": 25,
+        "label": "Auto-discovered",
+        "createdAt": 1797582880153
+      }
+    ],
+    "recentActions": []
+  },
+  "smartAccount": "CBK4QH6L6JHKPXOBCVFZYLVIXZB2DQCH2BQQASZSW6AMXSN5IKQKAPPX",
+  "ruleId": 1,
+  "txs": {
+    "deploySmartAccount": "b3eea212f465c28c7d5ef01a2f2d746c3bd77a4e73727e5c6f1e974eb9ee00a6",
+    "fundXlm": "4e2d8b91f96ce3aef8abbf195a48f7599bc53243adc97dbca64019b5cf1a2f5b",
+    "faucetKusdc": "0ff5efc4b86e92f5b35e8ca9c29f705c12864b2ad9e102d35073eed6c318c300",
+    "supplyAndBorrow": "f49335e151c78af8d7f8ebf2c83f93b0fffb3b05a9bd1363c3e04ed0d6c3641a",
+    "spendBorrowedKusdc": "f3e19e9f34a0abb3604810aa8d7bc6c25e262684b227e6e60527062f18820bb3",
+    "activatePolicy": "5b397e5504ed4690ba63f131e1eae0363de7b8f3d694e241e893422d3624b901"
+  },
+  "snapshots": {
+    "preCrash": {
+      "collateralXlm7": "12000000000",
+      "debtUsdc7": "860000000",
+      "reserveKusdc7": "170000000",
+      "hf7": "11651711",
+      "xlmGuardPMin14": "11719850000000"
+    },
+    "beforeStage1": {
+      "collateralXlm7": "12000000000",
+      "debtUsdc7": "860000000",
+      "reserveKusdc7": "170000000",
+      "hf7": "10936046"
+    },
+    "afterStage1": {
+      "collateralXlm7": "12000000000",
+      "debtUsdc7": "723461538",
+      "reserveKusdc7": "33461538",
+      "hf7": "13000000"
+    },
+    "beforeStage2": {
+      "collateralXlm7": "12000000000",
+      "debtUsdc7": "723461538",
+      "reserveKusdc7": "33461538",
+      "hf7": "11227272"
+    },
+    "afterStage2": {
+      "collateralXlm7": "10464534831",
+      "debtUsdc7": "547330254",
+      "reserveKusdc7": "0",
+      "hf7": "12941331"
+    }
+  },
+  "stage1": {
+    "source": "direct-executor",
+    "exec": {
+      "simulated": true,
+      "executed": true,
+      "txHash": "b5c821856f3b60685339e3426eda97b510d86848136888d3bd51cae0ffbbb6a3",
+      "ledger": 6311882,
+      "result": {
+        "hf_after_7": "13000000",
+        "hf_before_7": "10936046",
+        "partial": false,
+        "refused": false,
+        "stage1_repaid": "136538462",
+        "stage2_repaid": "0",
+        "stage2_swapped_col": "0"
+      },
+      "resources": {
+        "cpuInstructions": 45172586,
+        "readEntries": 25,
+        "writeEntries": 8,
+        "readBytes": 0,
+        "writeBytes": 1984,
+        "minResourceFee": "3216039"
+      }
+    }
+  },
+  "stage2": {
+    "source": "keeper-daemon",
+    "event": {
+      "id": 22,
+      "actionId": "6d8399af68520c021d919fc5f016d35eb12f252001f0cd144dfe3bd30da8fdf0",
+      "smartAccount": "CBK4QH6L6JHKPXOBCVFZYLVIXZB2DQCH2BQQASZSW6AMXSN5IKQKAPPX",
+      "ledger": 6311900,
+      "kind": "REFUSED_THIN_POOL",
+      "detail": "Refused Stage 2 swap due to thin pool / slippage cap (collaterals intact): {\"txHash\":\"a26b325263315f2052340cc657704b27e9043da62b3df504fd27d8cc3f40d8a1\",\"hf_before_7\":\"11227272\",\"hf_after_7\":\"12941331\",\"stage1_repaid\":\"33461538\",\"stage2_swapped_col\":\"1535465169\",\"stage2_repaid\":\"142669746\",\"resources\":{\"cpuInstructions\":83003616,\"readEntries\":34,\"writeEntries\":16,\"readBytes\":0,\"writeBytes\":4544,\"minResourceFee\":\"2085184\"}}",
+      "createdAt": 1797583155646
+    },
+    "parsed": {
+      "txHash": "a26b325263315f2052340cc657704b27e9043da62b3df504fd27d8cc3f40d8a1",
+      "hf_before_7": "11227272",
+      "hf_after_7": "12941331",
+      "stage1_repaid": "33461538",
+      "stage2_swapped_col": "1535465169",
+      "stage2_repaid": "142669746",
+      "resources": {
+        "cpuInstructions": 83003616,
+        "readEntries": 34,
+        "writeEntries": 16,
+        "readBytes": 0,
+        "writeBytes": 4544,
+        "minResourceFee": "2085184"
+      }
+    }
+  },
+  "suddenDrop": {
+    "suddenOut": "[sudden] simulationOracleA=$0.09500 vs simulationOracleB=$0.06175 (tx=bc5e806b7fa1920d01fefa464ee0ab96d2961abfbacb751ce9962c5782f1681b)\n[sudden] simulationDualOracleGuard response: validate_price sim failed: HostError: Error(Contract, #1105)\n",
+    "oracleStatus": "HALT_DIVERGENCE",
+    "keeperHaltState": {
+      "oracleStatus": {
+        "reflectorUsd": "0.0950",
+        "redstoneUsd": "0.0617",
+        "divergenceBps": 5384,
+        "status": "UNAVAILABLE"
+      },
+      "vault": {
+        "smartAccount": "CBK4QH6L6JHKPXOBCVFZYLVIXZB2DQCH2BQQASZSW6AMXSN5IKQKAPPX",
+        "ledger": 6311902,
+        "hf7": "12941331",
+        "state": "PAUSED_ORACLE_HALT",
+        "pRef14": "9500000000000",
+        "pSec14": "6175000000000",
+        "timestamp": 1797583176148
+      }
+    }
+  }
+}

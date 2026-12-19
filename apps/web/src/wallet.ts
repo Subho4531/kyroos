@@ -6,21 +6,24 @@ import { LobstrModule } from "@creit-tech/stellar-wallets-kit/modules/lobstr";
 import { HanaModule } from "@creit-tech/stellar-wallets-kit/modules/hana";
 import { LedgerModule } from "@creit-tech/stellar-wallets-kit/modules/ledger";
 import { Networks } from "@creit-tech/stellar-wallets-kit/types";
-import { TransactionBuilder, rpc, type xdr } from "@stellar/stellar-sdk";
+import { Address, TransactionBuilder, nativeToScVal, rpc, xdr } from "@stellar/stellar-sdk";
 import {
   BrowserWebAuthnAdapter,
   buildDelegatedSmartAccountCallXdr,
   buildDelegatedSmartAccountDeployXdr,
+  buildDepositAssetToSmartAccountXdr,
   buildDepositXlmToSmartAccountXdr,
   buildExternalContractTxXdr,
   deployAndFundPasskeySmartAccount,
   discoverDelegatedSmartAccount,
+  estimateContractCallFeeXlm7,
   executeSmartAccountContractCall,
   fetchTokenBalances7,
   formatFixed7,
   fundViaFriendbot,
   getTestnetConfig,
   isContractDeployed,
+  simulateProtectPermissionlessClient,
   submitAndPoll,
 } from "@kyroos/sdk";
 
@@ -43,6 +46,43 @@ export type ActiveSession = PasskeySession | ExternalWalletSession | null;
 const STORAGE_KEY = "kyroos.testnet.session.v1";
 const OWNER_SA_PREFIX = "kyroos.testnet.sa-owner.v1:";
 const KEEPER_URL = (import.meta.env.VITE_KEEPER_URL as string | undefined) ?? "http://127.0.0.1:8787";
+
+export function formatWalletError(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  if (typeof err === "string") return err;
+  if (err && typeof err === "object") {
+    const o = err as Record<string, unknown>;
+    if (typeof o.message === "string" && o.message.trim()) return o.message;
+    if (o.error && typeof o.error === "object") {
+      const inner = o.error as Record<string, unknown>;
+      if (typeof inner.message === "string" && inner.message.trim()) return inner.message;
+    }
+    try {
+      return JSON.stringify(err);
+    } catch {
+      // fall through
+    }
+  }
+  return String(err);
+}
+
+async function signWithWalletKit(xdrStr: string, address: string): Promise<string> {
+  ensureWalletKit();
+  const cfg = getTestnetConfig();
+  let result: { signedTxXdr?: string };
+  try {
+    result = await StellarWalletsKit.signTransaction(xdrStr, {
+      networkPassphrase: cfg.networkPassphrase,
+      address,
+    });
+  } catch (err) {
+    throw new Error(formatWalletError(err));
+  }
+  if (!result?.signedTxXdr) {
+    throw new Error("Wallet closed or did not return signed transaction XDR");
+  }
+  return result.signedTxXdr;
+}
 
 export function getActiveSmartAccountAddress(session: ActiveSession): string | null {
   if (!session) return null;
@@ -211,10 +251,7 @@ export async function deployLinkedSmartAccountWithWallet(session: ExternalWallet
     });
   }
 
-  const { signedTxXdr } = await StellarWalletsKit.signTransaction(prepDeploy.xdr, {
-    networkPassphrase: cfg.networkPassphrase,
-    address: session.address,
-  });
+  const signedTxXdr = await signWithWalletKit(prepDeploy.xdr, session.address);
   const server = new rpc.Server(cfg.sorobanRpc);
   const parsed = TransactionBuilder.fromXDR(signedTxXdr, cfg.networkPassphrase);
   const res = await submitAndPoll(server, parsed as never);
@@ -250,10 +287,7 @@ export async function depositXlmToSmartAccountWithWallet(
     smartAccountId,
     amountXlm7,
   });
-  const { signedTxXdr } = await StellarWalletsKit.signTransaction(xdrStr, {
-    networkPassphrase: cfg.networkPassphrase,
-    address: ownerAddress,
-  });
+  const signedTxXdr = await signWithWalletKit(xdrStr, ownerAddress);
   const server = new rpc.Server(cfg.sorobanRpc);
   const parsed = TransactionBuilder.fromXDR(signedTxXdr, cfg.networkPassphrase);
   const res = await submitAndPoll(server, parsed as never);
@@ -302,6 +336,175 @@ export async function ensureProtectedVaultAndBalance(
   return { session: current, vaultAddress, createdVault, depositedXlm7 };
 }
 
+export interface GuidedTxStep {
+  id: string;
+  label: string;
+  detail: string;
+  buttonText: string;
+  execute: () => Promise<{ hash?: string; message?: string }>;
+}
+
+/**
+ * Builds a sequential 1-click-per-popup stepper so browser wallet extensions never
+ * block background 2nd/3rd popups or stall inside an opaque spinner loop.
+ */
+export function buildVaultPreflightSteps(params: {
+  session: ExternalWalletSession;
+  requiredXlm7: bigint;
+  currentVaultXlm7: bigint;
+  onSessionUpdated: (s: ExternalWalletSession) => void;
+  finalStep: {
+    id: string;
+    label: string;
+    detail: string;
+    buttonText: string;
+    run: (readySession: ExternalWalletSession, vaultAddress: string) => Promise<{ hash?: string; message?: string }>;
+  };
+}): GuidedTxStep[] {
+  let latestSession: ExternalWalletSession = params.session;
+  const steps: GuidedTxStep[] = [];
+  const needsVault = !latestSession.linkedSmartAccount;
+
+  if (needsVault) {
+    steps.push({
+      id: "activate-vault",
+      label: "Activate Personal Vault",
+      detail: "One-time OZ v0.8.0 self-custody setup",
+      buttonText: "Step 1: Activate Vault (Wallet Popup)",
+      execute: async () => {
+        const res = await deployLinkedSmartAccountWithWallet(latestSession);
+        latestSession = res.session;
+        params.onSessionUpdated(res.session);
+        return { hash: res.txHash !== "already-deployed" ? res.txHash : undefined };
+      },
+    });
+  }
+
+  const approxShortfall7 =
+    params.requiredXlm7 > 0n
+      ? needsVault
+        ? params.requiredXlm7
+        : params.requiredXlm7 > params.currentVaultXlm7
+          ? params.requiredXlm7 - params.currentVaultXlm7
+          : 0n
+      : 0n;
+
+  if (approxShortfall7 > 0n) {
+    steps.push({
+      id: "transfer-xlm",
+      label: `Transfer ${formatFixed7(approxShortfall7, 2)} XLM`,
+      detail: "Moves XLM from Wallet G… to Vault C…",
+      buttonText: `Step ${steps.length + 1}: Transfer ${formatFixed7(approxShortfall7, 2)} XLM (Wallet Popup)`,
+      execute: async () => {
+        const vaultId = latestSession.linkedSmartAccount;
+        if (!vaultId) {
+          throw new Error("Personal Vault not activated yet");
+        }
+        const balances = await fetchTokenBalances7(vaultId);
+        const exactShortfall =
+          params.requiredXlm7 > balances.xlm7 ? params.requiredXlm7 - balances.xlm7 : 0n;
+        if (exactShortfall <= 0n) {
+          return {};
+        }
+        const res = await depositXlmToSmartAccountWithWallet(
+          latestSession.address,
+          vaultId,
+          exactShortfall,
+        );
+        return { hash: res.hash };
+      },
+    });
+  }
+
+  steps.push({
+    id: params.finalStep.id,
+    label: params.finalStep.label,
+    detail: params.finalStep.detail,
+    buttonText:
+      steps.length === 0
+        ? "Confirm & Sign Transaction"
+        : `Step ${steps.length + 1}: ${params.finalStep.buttonText}`,
+    execute: async () => {
+      const vaultId = latestSession.linkedSmartAccount;
+      if (!vaultId) {
+        throw new Error("Personal Vault not activated yet");
+      }
+      return params.finalStep.run(latestSession, vaultId);
+    },
+  });
+
+  return steps;
+}
+
+export async function depositAssetToVaultWithWallet(
+  session: ExternalWalletSession,
+  assetContractId: string,
+  amount7: bigint,
+  onProgress?: (status: string) => void,
+): Promise<{ session: ExternalWalletSession; hash: string; feePaidXlm7: bigint }> {
+  ensureWalletKit();
+  const cfg = getTestnetConfig();
+  const ensured = await ensureProtectedVaultAndBalance(session, 0n, onProgress);
+  onProgress?.("Transferring asset from Wallet to Personal Vault (approve wallet popup)...");
+  const { xdr: xdrStr, estimatedFeeXlm7 } = await buildDepositAssetToSmartAccountXdr({
+    ownerAddress: ensured.session.address,
+    smartAccountId: ensured.vaultAddress,
+    assetContractId,
+    amount7,
+  });
+  const signedTxXdr = await signWithWalletKit(xdrStr, ensured.session.address);
+  const server = new rpc.Server(cfg.sorobanRpc);
+  const parsed = TransactionBuilder.fromXDR(signedTxXdr, cfg.networkPassphrase);
+  const res = await submitAndPoll(server, parsed as never);
+  return { session: ensured.session, hash: res.hash, feePaidXlm7: estimatedFeeXlm7 };
+}
+
+export async function withdrawTokenFromVault(
+  session: ActiveSession,
+  assetContractId: string,
+  recipientAddress: string,
+  amount7: bigint,
+): Promise<{ hash: string }> {
+  const vaultId = getActiveSmartAccountAddress(session);
+  if (!session || !vaultId) {
+    throw new Error("Activate your Personal Vault first");
+  }
+  if (amount7 <= 0n) {
+    throw new Error("Withdraw amount must be positive");
+  }
+  const res = await submitSessionContractCall(session, assetContractId, "transfer", [
+    Address.fromString(vaultId).toScVal(),
+    Address.fromString(recipientAddress).toScVal(),
+    nativeToScVal(amount7, { type: "i128" }),
+  ]);
+  return { hash: res.hash };
+}
+
+export async function uninstallShieldPolicy(session: ActiveSession, ruleId: number): Promise<{ hash: string }> {
+  const vaultId = getActiveSmartAccountAddress(session);
+  if (!session || !vaultId) {
+    throw new Error("Activate your Personal Vault first");
+  }
+  const res = await submitSessionContractCall(session, vaultId, "remove_context_rule", [
+    xdr.ScVal.scvU32(ruleId),
+  ]);
+  return { hash: res.hash };
+}
+
+export async function estimateVaultCallFee(
+  session: ActiveSession,
+  contractId: string,
+  method: string,
+  args: xdr.ScVal[],
+): Promise<{ feeXlm7: bigint; needsRestore: boolean }> {
+  return estimateContractCallFeeXlm7({
+    contractId,
+    method,
+    args,
+    sourceAccount: session?.kind === "external" ? session.address : undefined,
+  });
+}
+
 export async function fetchHorizonNativeBalance7(address: string): Promise<bigint> {
   if (!address.startsWith("G")) return 0n;
   const cfg = getTestnetConfig();
@@ -343,28 +546,51 @@ export async function registerAccountWithKeeper(smartAccount: string, label = "K
 export async function triggerKeeperProtectCheck(smartAccount: string, dryRun = false): Promise<{
   simulated: boolean;
   executed: boolean;
+  refused?: boolean;
+  healthy?: boolean;
+  hfBefore7?: bigint;
+  hfAfter7?: bigint;
   txHash?: string;
   error?: string;
+  source: "keeper" | "static-rpc";
 }> {
-  const res = await fetch(`${KEEPER_URL}/api/protect`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ smartAccount, dryRun }),
-  });
-  const body = (await res.json()) as {
-    simulated?: boolean;
-    executed?: boolean;
-    txHash?: string;
-    error?: string;
-  };
-  if (!res.ok) {
-    throw new Error(body.error ?? `Keeper request failed (${res.status})`);
+  try {
+    const res = await fetch(`${KEEPER_URL}/api/protect`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ smartAccount, dryRun }),
+    });
+    const body = (await res.json()) as {
+      simulated?: boolean;
+      executed?: boolean;
+      txHash?: string;
+      error?: string;
+      result?: { refused?: boolean; hf_before_7?: string | number; hf_after_7?: string | number };
+    };
+    if (res.ok) {
+      return {
+        simulated: Boolean(body.simulated),
+        executed: Boolean(body.executed),
+        refused: Boolean(body.result?.refused),
+        txHash: body.txHash,
+        error: body.error,
+        source: "keeper",
+      };
+    }
+  } catch {
+    // Local Keeper offline (e.g. static GitHub/Cloudflare Pages hosting) -> fall back to direct Testnet RPC simulation
   }
+
+  const sim = await simulateProtectPermissionlessClient({ smartAccount });
   return {
-    simulated: Boolean(body.simulated),
-    executed: Boolean(body.executed),
-    txHash: body.txHash,
-    error: body.error,
+    simulated: sim.simulated,
+    executed: false,
+    refused: sim.refused,
+    healthy: sim.healthy,
+    hfBefore7: sim.hfBefore7,
+    hfAfter7: sim.hfAfter7,
+    error: sim.error,
+    source: "static-rpc",
   };
 }
 
@@ -406,10 +632,7 @@ export async function submitSessionContractCall(
         method,
         args,
       });
-  const { signedTxXdr } = await StellarWalletsKit.signTransaction(xdrStr, {
-    networkPassphrase: cfg.networkPassphrase,
-    address: session.address,
-  });
+  const signedTxXdr = await signWithWalletKit(xdrStr, session.address);
   const server = new rpc.Server(cfg.sorobanRpc);
   const parsed = TransactionBuilder.fromXDR(signedTxXdr, cfg.networkPassphrase);
   const res = await submitAndPoll(server, parsed as never);

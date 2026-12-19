@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { Check, Copy, Cpu, ExternalLink, Landmark, Radio, Search, Shield } from "lucide-react";
+import { Check, Coins, Copy, Cpu, ExternalLink, Landmark, Radio, Search, Shield } from "lucide-react";
 import { getTestnetConfig } from "@kyroos/sdk";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -86,15 +86,71 @@ export function ContractRegistry() {
         icon: Cpu,
       },
       {
-        label: "BLEND V2 POOL",
-        ticker: "LEND",
+        label: "TESTNET BLEND POOL",
+        ticker: "REAL",
         category: "defi",
         id: cfg.blendV2.pool,
-        role: "TestnetV2 Pool",
-        tier: "XLM / USDC",
-        note: "Live Stellar Blend V2 isolated lending pool backing user collateral and USDC debt.",
+        role: "Real Blend V2 pool (Testnet)",
+        tier: "Testnet Real",
+        note: "Shared Blend V2 Testnet pool (protection layer infrastructure only — Kyroos is not a lender).",
         icon: Landmark,
       },
+      ...(cfg.kyroos.simulationOracleA || cfg.kyroos.simulationOracle
+        ? [
+            {
+              label: "TESTNET SIMULATION ORACLE",
+              ticker: "SIM",
+              category: "oracle" as const,
+              id: cfg.kyroos.simulationOracleA ?? cfg.kyroos.simulationOracle!,
+              role: "Testnet simulation oracle (Kyroos-controlled)",
+              tier: "Simulation Only",
+              note: "Testnet simulation oracle (Kyroos-controlled, 7 decimals) synced from DualOracleGuard validate_price when healthy; Crash Lab infrastructure only.",
+              icon: Radio,
+            },
+          ]
+        : []),
+      ...(cfg.kyroos.simulationDualOracleGuard
+        ? [
+            {
+              label: "SIMULATION DUAL ORACLE GUARD",
+              ticker: "SIM",
+              category: "oracle" as const,
+              id: cfg.kyroos.simulationDualOracleGuard,
+              role: "simulation guard, controlled prices",
+              tier: "Simulation Only",
+              note: "Second instance of dual_oracle_guard.wasm fed by SimOracleA + SimOracleB for gradual crash & guard-halt simulations (real guard stays on Reflector + RedStone).",
+              icon: Radio,
+            },
+          ]
+        : []),
+      ...(cfg.kyroos.simulationPool
+        ? [
+            {
+              label: "KYROOS SIMULATION POOL",
+              ticker: "SIM",
+              category: "defi" as const,
+              id: cfg.kyroos.simulationPool,
+              role: "Blend-compatible Testnet simulation pool",
+              tier: "Simulation Only",
+              note: "Kyroos Blend V2-compatible Testnet simulation pool (XLM 0.75/0.85, kUSDC 0.90/0.95); Crash Lab infrastructure only, not a lender product.",
+              icon: Landmark,
+            },
+          ]
+        : []),
+      ...(cfg.tokens.kusdc
+        ? [
+            {
+              label: "KYROOS SIMULATION USD (kUSDC)",
+              ticker: "TOKEN",
+              category: "defi" as const,
+              id: cfg.tokens.kusdc,
+              role: "SEP-41 Testnet Simulation Token + Faucet",
+              tier: "Simulation Only",
+              note: "Bounded Testnet simulation USD token paired 1:1 with USD oracle feeds & seeded in Soroswap XLM/kUSDC.",
+              icon: Coins,
+            },
+          ]
+        : []),
       {
         label: "REFLECTOR SEP-40",
         ticker: "ORACLE",
@@ -145,7 +201,7 @@ export function ContractRegistry() {
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-base font-semibold text-zinc-100">Verified Stellar Testnet Registry</h2>
-          <p className="text-xs text-zinc-500">Live deployed contracts for Protocol 25+ / Blend TestnetV2</p>
+          <p className="text-xs text-zinc-500">Live deployed contracts for Protocol 25+ / Blend Testnet pools</p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <div className="relative w-56">
