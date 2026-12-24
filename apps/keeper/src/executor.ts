@@ -14,6 +14,7 @@ import {
   xdr,
 } from "@stellar/stellar-sdk";
 import {
+  DEFAULT_FETCH_TIMEOUT_MS,
   SIM_NULL_ACCOUNT,
   encodeAuthPayloadV08,
   encodeProtectParams,
@@ -52,10 +53,6 @@ export function loadKeeperKeypair(): Keypair | null {
   return loadKeypairByEnvNames(["KEEPER_SECRET"]);
 }
 
-export function loadSimulationOracleAdminKeypair(): Keypair | null {
-  return loadKeypairByEnvNames(["SIMULATION_ORACLE_ADMIN_SECRET", "DEPLOYER_SECRET", "KEEPER_SECRET"]);
-}
-
 export interface ProtectSorobanResources {
   cpuInstructions: number;
   readEntries: number;
@@ -88,27 +85,15 @@ export async function simulateAndExecuteProtect(opts: {
   maxRounds?: number;
   estCostBps?: bigint;
   dryRun?: boolean;
-  simulationTrack?: boolean;
-  protectorContractId?: string;
-  poolContractId?: string;
-  swapAdapterContractId?: string;
-  debtTokenContractId?: string;
 }): Promise<ProtectExecutionResult> {
   const cfg = getTestnetConfig();
-  const useSim = opts.simulationTrack ?? false;
-  const protectorId =
-    opts.protectorContractId ??
-    (useSim && cfg.kyroos.simulationKyroosProtector
-      ? cfg.kyroos.simulationKyroosProtector
-      : cfg.kyroos.kyroosProtector);
-  const poolId =
-    opts.poolContractId ?? (useSim && cfg.kyroos.simulationPool ? cfg.kyroos.simulationPool : cfg.blendV2.pool);
-  const swapAdapterId =
-    opts.swapAdapterContractId ??
-    (useSim && cfg.kyroos.simulationSwapAdapter ? cfg.kyroos.simulationSwapAdapter : cfg.kyroos.swapAdapter);
-  const debtTokenId =
-    opts.debtTokenContractId ??
-    (useSim && cfg.tokens.kusdc ? cfg.tokens.kusdc : cfg.tokens.blendUsdc);
+  if (["simulationTrack", "protectorContractId", "poolContractId", "swapAdapterContractId", "debtTokenContractId"].some(key => key in opts)) {
+    throw new Error("Market-only keeper refuses contract overrides");
+  }
+  const protectorId = cfg.kyroos.kyroosProtector;
+  const poolId = cfg.blendV2.pool;
+  const swapAdapterId = cfg.kyroos.swapAdapter;
+  const debtTokenId = cfg.tokens.blendUsdc;
 
   const server = new rpc.Server(opts.rpcUrl);
   const actionBytes = new Uint8Array(
@@ -262,10 +247,18 @@ export async function simulateAndExecuteProtect(opts: {
   };
 
   const retval = finalSim.result?.retval ? scValToNative(finalSim.result.retval) : undefined;
-  if (opts.dryRun || !opts.keeperKeypair) {
+  if (!retval || typeof retval.hf_after_7 !== "bigint" || typeof retval.hf_before_7 !== "bigint") {
+    return { simulated: false, executed: false, error: "Missing protect result", resources };
+  }
+  if (resources.cpuInstructions > 400_000_000 || rpc.Api.isSimulationRestore(finalSim)) {
+    return { simulated: false, executed: false, error: "CPU limit exceeded or archival recovery required", resources };
+  }
+  if (opts.dryRun !== false || !opts.keeperKeypair) {
     return { simulated: true, executed: false, result: retval, resources };
   }
 
+  if (process.env.KEEPER_EXECUTE !== "true") throw new Error("Execution disabled");
+  if ((await server.getNetwork()).passphrase !== cfg.networkPassphrase) throw new Error("Testnet required");
   const prepared = await server.prepareTransaction(txWithAuth);
   prepared.sign(opts.keeperKeypair);
   const res = await submitAndPoll(server, prepared);
@@ -274,7 +267,7 @@ export async function simulateAndExecuteProtect(opts: {
     executed: true,
     txHash: res.hash,
     ledger: res.ledger,
-    result: res.returnValue ?? retval,
+    result: res.returnValue,
     resources,
   };
 }
@@ -305,6 +298,7 @@ export async function discoverInstalledSmartAccounts(
     policyIds?: string[];
     pageLimit?: number;
     maxPages?: number;
+    timeoutMs?: number;
     fetchImpl?: typeof fetch;
   },
 ): Promise<DiscoveryBatchResult> {
@@ -312,12 +306,10 @@ export async function discoverInstalledSmartAccounts(
   if (startLedger <= 0 && !opts?.cursor) {
     return { accounts: [], uninstalled: [], nextCursor: null, latestLedger: 0 };
   }
-  const policyIds = opts?.policyIds ?? [
-    cfg.kyroos.kyroosPolicy,
-    ...(cfg.kyroos.simulationKyroosPolicy ? [cfg.kyroos.simulationKyroosPolicy] : []),
-  ];
+  const policyIds = opts?.policyIds ?? [cfg.kyroos.kyroosPolicy];
   const limit = opts?.pageLimit ?? 100;
   const maxPages = opts?.maxPages ?? 20;
+  const timeoutMs = opts?.timeoutMs ?? DEFAULT_FETCH_TIMEOUT_MS;
   const fetchFn = opts?.fetchImpl ?? fetch;
 
   const installedMap = new Map<string, number>();
@@ -332,17 +324,27 @@ export async function discoverInstalledSmartAccounts(
       ? { filters: [{ type: "contract", contractIds: policyIds }], pagination }
       : { startLedger, filters: [{ type: "contract", contractIds: policyIds }], pagination };
 
-    const res = await fetchFn(rpcUrl, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: page + 1,
-        method: "getEvents",
-        params,
-      }),
-    });
-    if (!res.ok) break;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`getEvents timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    let res: Response;
+    try {
+      res = await fetchFn(rpcUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: page + 1,
+          method: "getEvents",
+          params,
+        }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res.ok) throw new Error("Policy event lookup failed");
     const payload = (await res.json()) as {
       result?: {
         latestLedger?: number;
@@ -350,6 +352,7 @@ export async function discoverInstalledSmartAccounts(
         events?: Array<{ ledger?: number; pagingToken?: string; topic?: string[]; value?: string }>;
       };
     };
+    if (!Array.isArray(payload.result?.events)) throw new Error("Policy events unavailable");
     if (typeof payload.result?.latestLedger === "number") {
       latestLedger = payload.result.latestLedger;
     }

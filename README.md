@@ -1,36 +1,46 @@
 # Kyroos Finance
 
-**Non-Custodial Automated Liquidation Protection for Stellar Blend V2** — powered by **OpenZeppelin Smart Accounts (`stellar-accounts = "=0.8.0"`)**, **Dual Fail-Closed SEP-40 Oracles (Reflector + RedStone)**, **Reserve-First USDC Repayment**, and **Mode B Iterative Unwind**.
+Kyroos monitors a borrower’s Blend V2 position on Stellar Testnet. The borrower authorizes a limited repayment policy through an OpenZeppelin smart account. When the health factor crosses the signed threshold, the protector can repay with USDC held in that account. Missing or invalid market inputs stop automated protection.
 
-> **Scope:** Kyroos is a **non-custodial liquidation protection layer, not a lender** (`docs/BUSINESS_MODEL.md`). The shared Blend Testnet pool (`CCEBVD...`) is external infrastructure and Kyroos never writes to its mock oracle. For isolated Crash Lab Testnet simulations, Kyroos uses `contracts/kusdc-token` (`kUSDC`), `contracts/kyroos-demo-pool` (Blend-compatible simulation pool), `contracts/kyroos-demo-oracle` (**Testnet simulation oracle (Kyroos-controlled)**), and a second `dual_oracle_guard.wasm` instance (**simulation guard, controlled prices**), while the real guard remains strictly on **Reflector + RedStone**. Mainnet support (`pnpm shadow:mainnet`) is **strictly read-only shadow monitoring** against `blendV2_1.fixedPool` with zero deployment and zero transactions.  
-> **Non-Custodial:** User collateral and USDC reserves never leave the user's OpenZeppelin Smart Account. Reduces liquidation risk within configured dual-oracle & slippage bounds (safe shadow mode `KEEPER_EXECUTE=false` by default).  
-> **Wallets:** Supports **Varial (formerly Freighter)**, Lobstr, xBull, Hana, Albedo, Ledger & Browser WebAuthn Passkeys.
+**What ran on Testnet** — [Stage 1 receipt and cleanup](docs/TESTNET_PROOF.md). On 22 December 2026 a deliberately triggered repayment used 55.3194901 USDC and sold zero XLM. The guard health factor rose from 1.1900011 to 1.6500005. The shared Blend pool uses a skewed mock oracle for its own checks. Kyroos used [Reflector and RedStone](docs/ORACLE_DEBUG.md). The test did not reproduce a market crash.
 
----
+**What remains simulated** — Stage 2 collateral sales and Status 3 operation are covered by local tests and [lab scenarios](lab/src/scenarios.ts). Crash Lab changes local calculations only. An actual Stage 2 sale on the shared Blend pool, wallet signing by hand, archival recovery, a continuous 24-hour dry run and Docker/Caddy testing remain open. The contracts are unaudited.
 
-## Architecture
+## D1 local implementation
 
-1. **Smart Account & Policy Tier (`contracts/kyroos-policy`, `contracts/kyroos-protector`)**
-   - Users attach `KyroosPolicy` to `CallContract` context rules on their OpenZeppelin `v0.8.0` Smart Account.
-   - `KyroosProtector::protect()` acts as a stateless coordinator enforcing 8 atomic checks (pause state, ledger cooldown, DualOracleGuard band, `HF <= trigger_hf`, per-action/daily caps, strict swap `min_out`, `HF_after > HF_before`, and strict destination locking).
-   - **Stage 1 (Reserve-First):** Repays Blend debt directly from idle USDC inside the Smart Account (zero DEX swap fee).
-   - **Stage 2 (Mode B Iterative Unwind):** Executes iterative `WithdrawCollateral -> Swap -> Repay` via `pool.submit(user, user, user, ...)` — remaining operational even when Blend pools enter **Status 3 ("On Ice")** where `flash_loan` is disabled.
+[Borrower and integration guide](docs/D1.md) · [17 acceptance results](docs/D1_TEST_LOG.txt) · [Independent verification prompt](docs/D1_ANTIGRAVITY.md)
 
-2. **Oracle Validation Tier (`contracts/dual-oracle-guard`, `contracts/redstone-sep40-adapter`)**
-   - Trimmed median/TWAP over Reflector SEP-40 `prices(asset, 6)` paired with `redstone-sep40-adapter` (normalizing RedStone Testnet's 8-decimal, ms-timestamp feed to 14-decimal SEP-40).
-   - Fails closed on staleness (`> 21,600s` on Testnet guard / `< 6` Reflector ticks) or cross-feed divergence (`> 200 bps` real guard / `300 bps` simulation guard), with strictly pure getters (no persistent TTL mutation).
+## D2 · Stellar Testnet release, 23 December 2026
 
-3. **Verified Swap Tier (`contracts/swap-adapter`)**
-   - Supports Testnet-verified `SoroswapRouterDirect` (direct pair only via `router_pair_for`, `authorize_as_current_contract` token transfer authorization, `token_in != token_out` (`SameToken`), `min_out` enforced against `DualOracleGuard` floor, and post-swap balance deltas `>= min_out`).
-   - `SoroswapAggregatorV3` returns `SwapAdapterError::Unsupported` (`1303`) until the Mainnet aggregator interface is verified. (`MockAmm` lives strictly inside `contracts/lab-mocks` for local tests/lab and is absent from `swap_adapter.wasm`.)
+The new pair is deployed. The seven borrower events are pending. The previous dashboard and its default keeper still target the earlier pair. The dedicated D2 runner uses the new [registry entries](packages/math-vectors/networks.json) and its own fee key. No previous receipt counts toward D2.
 
-4. **Off-Chain SDK, 5s Open Keeper & Web Dashboard**
-   - `@kyroos/sdk`: Bit-exact `BigInt` math matching `packages/math-vectors/vectors.json` + OpenZeppelin `v0.8.0` `AuthDigestPreimage` & canonical Low-S WebAuthn signer (`BrowserWebAuthnAdapter`).
-   - `apps/keeper`: Open permissionless 5-second daemon (`KEEPER_EXECUTE=false` safe dry-run default) with dual-RPC round pinning, dynamic `getEvents` rule discovery + SQLite WAL registry, Bearer/CORS-protected endpoints, Telegram alerts, TTL extension job, and JSON/CSV shadow exports.
-   - `apps/web`: Static React 18 + Vite 6 application with separate `/` Landing Page and `/app` Workspace (`ShieldCommandCenter` with What-If slider & Days-to-Liq estimate, `PortfolioPanel` + CSV export, `CrashLab` with Scenarios `B/C/D/E/G` + Crash button, `ArmShieldCard`, `ActivityFeed` with Stellar Expert tx links, and `en`/`bn`/`hi` localization).
-   - `lab/`: Deterministic TypeScript/SQLite acceptance suite covering **Scenarios A–H**.
+- Policy `CAUUH2JSDWWYBEFMGRGYINKUJKGKK4P4RHAXCCYSPX2WQ7E5K4YYEXDO`
+- Protector `CCU22PH2N5E7WTCNP2PEFLUDJQDF3YRXAWMFTFXKRLHC6MN6GMBSITRA`
+- Existing price guard `CDJ5RBBR4UDRBCD3ZNP56S3W2JMBTEPBFFMIT473OYRU4M4DMCGA5NL3`
+- Existing swap adapter `CCX252QHM5OJKGXQXMQAQRSJZN4C2HEOLJJ3CVAANYDRT4CNUY4QKR27`
+- Shared Blend TestnetV2 pool `CCEBVDYM32YNYCVNRXQKDFFPISJJCV557CDZEIRBEE4NCV4KHPQ44HGF`
 
----
+| Confirmed Testnet operation | Ledger | Transaction |
+| --- | --- | --- |
+| Upload policy code | 6396481 | [`910facf21663250430f696bebd33a209b9563d11c952e793a966d98a89dca803`](https://stellar.expert/explorer/testnet/tx/910facf21663250430f696bebd33a209b9563d11c952e793a966d98a89dca803) |
+| Deploy policy with separate admin | 6396482 | [`37428f47bc93e110e176f13c1f36d328c7a4bc90842ba12bd398404180f7cd67`](https://stellar.expert/explorer/testnet/tx/37428f47bc93e110e176f13c1f36d328c7a4bc90842ba12bd398404180f7cd67) |
+| Upload protector code | 6396483 | [`d2e308f1ac6f0d1a852fc9470769ec7a82a8e3d54384518bba8b2d7249d8cca1`](https://stellar.expert/explorer/testnet/tx/d2e308f1ac6f0d1a852fc9470769ec7a82a8e3d54384518bba8b2d7249d8cca1) |
+| Deploy protector with existing guard | 6396484 | [`4a6813c964d60c1d49a030a62a7c05870bcde20c2449d37e2469d7be6220627f`](https://stellar.expert/explorer/testnet/tx/4a6813c964d60c1d49a030a62a7c05870bcde20c2449d37e2469d7be6220627f) |
+| Fund the fee-only keeper with 10 Testnet XLM | 6396485 | [`cfb205c3b8f204455143e88bdfef93998c8d610f52467569dbdde86cfe1437d0`](https://stellar.expert/explorer/testnet/tx/cfb205c3b8f204455143e88bdfef93998c8d610f52467569dbdde86cfe1437d0) |
+
+[Raw evidence and feed checks](docs/d2/README.md) · [Transaction index](docs/d2/transactions.csv) · [Keys by public role and code hashes](docs/d2/release.json)
+
+### Trust, threats and failure behavior
+
+The smart account owner authorizes changes and pause. A stolen owner key can compromise the account. The fee payer has no owner signature. The policy and protector independently enforce repayment limits. The admin controls allowlist changes subject to the contract timelock. The keeper, admin and deployer have separate keys for this release. A keeper outage can leave loans unprotected. A public transaction may still fail or incur fees.
+
+Kyroos uses only the deployed Reflector and RedStone guard. Missing, old or divergent data stops protection, which can leave a borrower exposed. Blend applies its own test oracle internally. No Kyroos transaction writes that oracle or uses it to trigger a payment. This release is unaudited. No automatic protection is guaranteed.
+
+## Safety and evidence
+
+- Use Testnet only. Keep `KEEPER_EXECUTE=false`. Never share or commit `.env`. The read-only checks below do not need transaction submission.
+- Verify [deployed IDs and hashes](docs/market-release.json) against [the registry](packages/math-vectors/networks.json). Existing account rules require owner review before using this release.
+- See [architecture](docs/ARCHITECTURE.md), [price-path audit and proposed SOW correction](docs/NO_MOCK_AUDIT.md), [security regressions](docs/SECURITY.md) and [commercial scope](docs/BUSINESS_MODEL.md).
 
 ## Repository Structure
 
@@ -43,38 +53,55 @@
 │   └── sdk/                       # @kyroos/sdk (BigInt math + v0.8.0 WebAuthn signer)
 ├── apps/
 │   ├── keeper/                    # 5-second open permissionless keeper (SQLite WAL + REST/SSE)
-│   └── web/                       # Static React/Vite SPA & Crash Simulator
-└── lab/                           # Deterministic Scenarios A-G runner
+│   └── web/                       # Static React/Vite SPA (market-only Testnet UI)
+└── lab/                           # Deterministic Scenarios A-H runner
 ```
 
 ---
 
-## Quick Verification
+## Local checks
 
-### Rust / Soroban Contracts
-```bash
+Use Rust 1.91.1 or newer with the wasm32v1-none target, Stellar CLI 26 or newer, Node 20 or newer and pnpm 9 or newer.
+
+```sh
+pnpm install
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-```
-
-### TypeScript / Web / Keeper / Lab
-```bash
-pnpm install
+stellar contract build
 pnpm typecheck
-pnpm build
 pnpm test
+pnpm build
 pnpm lab:run-all
 ```
 
----
+On Windows use the GNU Rust toolchain for native checks. In PowerShell set `$env:RUSTUP_TOOLCHAIN='stable-x86_64-pc-windows-gnu'` and `$env:RUSTFLAGS='-C link-arg=-Wl,--exclude-all-symbols'`. Clear the native linker flag before building Wasm.
 
----
+## Read-only Testnet verification
 
-## What Is Tested / What Is Simulated / What Is Not Verified
+```sh
+node scripts/check-oracles.mjs --candidates
+node scripts/verify-market-release.mjs
+node scripts/verify-blend-receipt.mjs b2e926104eafba3cbb7ba4ad5d36bef3ebc3df4c79e7152d7d2694513dd3a0c5
+pnpm preflight
+```
 
-| Category | Exact Coverage & Evidence |
-| --- | --- |
-| **Tested (Rust Host + TS Unit Suites + Live Stage 1)** | `contracts/` Soroban tests (`cargo test --workspace`) run in `soroban-env-host` using real `env.set_auths()` (including GHSA-jpg9-m7w4-c7wc `#3017`, YieldBlox 2-tick spike `#1105`, Blend Status 3 "On Ice", Comet `SameToken`, K2 `#44452` pure oracle getters, K-01..K-12, and `ProtectParams::swap_deadline` <= 600s window vs unbounded zero-signer `signature_expiration_ledger`). `@kyroos/sdk`, `@kyroos/keeper`, and `@kyroos/web` unit tests verify math bit-parity, `BigInt` scaling, Bearer/CORS auth, paginated `getEvents` discovery, route code-splitting (`K-16`), and UI oracle safety. Live Stage 1 Reserve-First `protect()` was verified directly on external Blend pool `CCEBVD...` with the real guard (`1ee1d543...`, zero oracle writes). |
-| **Simulated (Deterministic TS & Controlled Crash Lab E2E)** | `lab/` Scenarios **A–H** run offline in Node/SQLite (`pnpm lab:run-all`). Live Simulation E2E (`scripts/verify-simulation-e2e.mjs`) executes on Stellar Testnet against Kyroos-controlled simulation infrastructure (`SimulationPool`, `KusdcToken`, **Testnet simulation oracle (Kyroos-controlled)** `SimOracleA`/`B`, and **simulation guard, controlled prices** `SimulationDualOracleGuard`)—detailed with tx hashes and Soroban `ConfigSetting` headroom percentages in [docs/TESTNET_PROOF.md](docs/TESTNET_PROOF.md). |
-| **Not Verified** | **(1)** Stage 2 Mode B unwind on external Blend Testnet pool (`CCEBVD...`), whose `mockOracle` (`CAZOKR...`) is externally controlled (`$0.42/XLM`) and never written by Kyroos, and factory clones (`CCZCSAV...`/`CBAIM3...`) lacking `BLND:USDC` backstop liquidity (`#1204`). **(2)** Live Soroban persistent archival + `RestoreFootprintOp` recovery (`PARTIAL` in [docs/SECURITY.md](docs/SECURITY.md)). **(3)** Public-domain ACME TLS issuance in Caddy (`deploy/keeper` build, `keeper (healthy)`, `/api/health`, and `caddy` startup verified with `KEEPER_DOMAIN=localhost`). **(4)** Mainnet execution and Mainnet `SoroswapAggregatorV3` (returns `Unsupported` `#1303`; Mainnet support is read-only shadow mode only). |
+Preflight also checks local web and dry-run keeper services. A saved receipt locator cannot replace a successful RPC lookup. Testnet history can expire.
+
+## D3 `rule_status` & `previewAction` sample (read-only)
+
+After building `@kyroos/sdk` (`pnpm --filter @kyroos/sdk build`), run:
+
+```sh
+node packages/sdk/examples/rule-status-preview.mjs CC7H463XPOLE4JXD3QRUVRD5BFHITDVAI2AGBWPWIDJNN3HV4MUGNZPT
+```
+
+Sample live Testnet result recorded at ledger `6397304` ([d3-status.json](docs/d2/d3-status.json)):
+
+```json
+{
+  "account": "CC7H463XPOLE4JXD3QRUVRD5BFHITDVAI2AGBWPWIDJNN3HV4MUGNZPT",
+  "ruleId": 1,
+  "result": { "spendable7": "0", "reason": "PriceUnavailable" }
+}
+```

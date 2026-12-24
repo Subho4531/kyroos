@@ -29,7 +29,7 @@ export interface TranslationDict {
   depositLabel: string;
   withdrawLabel: string;
   // Guard & Fee labels
-  feeTodoLabel: string;
+  feeStatusLabel: string;
   keeperCostCapNote: string;
   estPenaltyAvoidedLabel: string;
   signOnceArmLabel: string;
@@ -70,11 +70,11 @@ export const TRANSLATIONS: Record<Locale, TranslationDict> = {
     testnetBadge: "STELLAR TESTNET",
     custodyBadge: "Your Account, Your Control",
     disclaimer:
-      "Non-custodial OpenZeppelin Smart Account v0.8.0 policy execution on Stellar Testnet. Keepers can only reduce risk within signed caps; extreme oracle halts or thin pools may refuse swaps. Reserve-First prioritizes idle stablecoins before collateral swaps — CSV exports are informational, not tax or financial advice.",
+      "Stellar Testnet only. You control your funds. Price checks, liquidity and your limits can prevent repayment. Exports are for information only and do not provide financial or tax advice.",
     tabOracle: "Oracle",
     tabPortfolio: "Portfolio",
     tabVault: "Vault",
-    tabGuard: "Guard",
+    tabGuard: "Clutch",
     tabLend: "Lend & Borrow",
     tabDiagnostics: "Diagnostics",
     themeLight: "Light",
@@ -86,13 +86,13 @@ export const TRANSLATIONS: Record<Locale, TranslationDict> = {
     simulationPoolLabel: "Testnet simulation pool",
     vaultOwnerStatement:
       "This is your own OpenZeppelin Smart Account. Keepers can only execute bounded risk reduction and cannot withdraw your assets.",
-    yieldNotEnabledLine: "Yield on idle buffer: not enabled (possible future partner integration)",
+    yieldNotEnabledLine: "Reserves earn no yield. You can withdraw available funds with your signature.",
     xlmReserveUnusedLabel: "reserve (not yet used by Kyroos)",
     repayFromVault: "Repay from vault",
     depositLabel: "Deposit",
     withdrawLabel: "Withdraw",
-    feeTodoLabel: "fee: TODO (owner decides)",
-    keeperCostCapNote: "Keeper cost is charged within the cost cap.",
+    feeStatusLabel: "fee: TODO (owner decides)",
+    keeperCostCapNote: "Stellar network fees may apply.",
     estPenaltyAvoidedLabel: "Estimated penalty avoided",
     signOnceArmLabel: "Arm Protection (Sign Once)",
     wizardTitle: "Arm Protection",
@@ -133,7 +133,7 @@ export const TRANSLATIONS: Record<Locale, TranslationDict> = {
     tabOracle: "ওরাকল",
     tabPortfolio: "পোর্টফোলিও",
     tabVault: "ভল্ট",
-    tabGuard: "গার্ড",
+    tabGuard: "Clutch",
     tabLend: "ধার ও জমা",
     tabDiagnostics: "ডায়াগনস্টিকস",
     themeLight: "লাইট",
@@ -150,8 +150,8 @@ export const TRANSLATIONS: Record<Locale, TranslationDict> = {
     repayFromVault: "ভল্ট থেকে পরিশোধ",
     depositLabel: "জমা দিন",
     withdrawLabel: "উত্তোলন",
-    feeTodoLabel: "ফি: TODO (মালিক নির্ধারণ করবেন)",
-    keeperCostCapNote: "কিপার খরচ আপনার কস্ট ক্যাপের মধ্যেই সীমাবদ্ধ।",
+    feeStatusLabel: "fee: TODO (owner decides)",
+    keeperCostCapNote: "Stellar নেটওয়ার্ক ফি লাগতে পারে।",
     estPenaltyAvoidedLabel: "সম্ভাব্য এড়ানো জরিমানা",
     signOnceArmLabel: "সুরক্ষা চালু করুন (একবার স্বাক্ষর)",
     wizardTitle: "সুরক্ষা সক্রিয় করুন",
@@ -192,7 +192,7 @@ export const TRANSLATIONS: Record<Locale, TranslationDict> = {
     tabOracle: "ऑरेकल",
     tabPortfolio: "पोर्टफोलियो",
     tabVault: "वॉल्ट",
-    tabGuard: "गार्ड",
+    tabGuard: "Clutch",
     tabLend: "लेंड और बॉरो",
     tabDiagnostics: "डायग्नोस्टिक्स",
     themeLight: "लाइट",
@@ -209,8 +209,8 @@ export const TRANSLATIONS: Record<Locale, TranslationDict> = {
     repayFromVault: "वॉल्ट से चुकाएं",
     depositLabel: "जमा करें",
     withdrawLabel: "निकालें",
-    feeTodoLabel: "शुल्क: TODO (मालिक तय करेंगे)",
-    keeperCostCapNote: "कीपर लागत आपकी कॉस्ट कैप के भीतर ही ली जाती है।",
+    feeStatusLabel: "fee: TODO (owner decides)",
+    keeperCostCapNote: "Stellar नेटवर्क शुल्क लग सकता है।",
     estPenaltyAvoidedLabel: "बचाया गया अनुमानित जुर्माना",
     signOnceArmLabel: "सुरक्षा चालू करें (एक बार साइन)",
     wizardTitle: "सुरक्षा सक्रिय करें",

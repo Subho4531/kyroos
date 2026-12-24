@@ -3,6 +3,18 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import test from "node:test";
+import { checkStageOneResult } from "./verify-blend-receipt.mjs";
+import { getTestnetConfig } from "../packages/sdk/dist/index.js";
+
+test("reserve-only proof requires matching Blend USDC repayment and improved health", () => {
+  const value = { stage1_repaid: 5n, stage2_repaid: 0n, stage2_swapped_col: 0n, hf_before_7: 1n, hf_after_7: 2n };
+  const request = { address: getTestnetConfig().tokens.blendUsdc, request_type: 5, amount: 5n };
+  checkStageOneResult(value, request);
+  assert.throws(() => checkStageOneResult(value, { ...request, amount: 6n }));
+  assert.throws(() => checkStageOneResult(value, { ...request, address: getTestnetConfig().tokens.xlmSac }));
+  assert.throws(() => checkStageOneResult({ ...value, stage2_swapped_col: 1n }, request));
+  assert.throws(() => checkStageOneResult({ ...value, hf_after_7: 1n }, request));
+});
 import {
   TESTNET_PASSPHRASE,
   assertTestnetOnly,
@@ -27,10 +39,6 @@ const ROOT = resolve(import.meta.dirname, "..");
 test("Renamed presentation scripts and simulation proof files exist and old demo names do not", () => {
   const mustExist = [
     "scripts/mentor-session.ps1",
-    "scripts/crash-lab-driver.mjs",
-    "scripts/verify-simulation-e2e.mjs",
-    "scripts/deploy-simulation-pool.mjs",
-    "scripts/deploy-simulation-track.mjs",
     "scripts/preflight.mjs",
     "docs/simulation-e2e-last-run.json",
   ];
@@ -44,6 +52,10 @@ test("Renamed presentation scripts and simulation proof files exist and old demo
     "scripts/verify-demo-pool-e2e.mjs",
     "scripts/deploy-demo-pool.mjs",
     "scripts/deploy-demo-track.mjs",
+    "scripts/crash-lab-driver.mjs",
+    "scripts/verify-simulation-e2e.mjs",
+    "scripts/deploy-simulation-pool.mjs",
+    "scripts/deploy-simulation-track.mjs",
     "docs/demo-e2e-last-run.json",
   ];
   for (const rel of mustNotExist) {
@@ -175,6 +187,9 @@ test("preflight evaluators classify PASS, WARN, and FAIL with fix commands clean
 
   assert.equal(evaluateOracleSourceCheck("Real XLM", { status: "OK", ageSecs: 10, spreadBps: 5 }, false).level, "PASS");
   assert.equal(evaluateOracleSourceCheck("Real XLM", { status: "UNAVAILABLE", ageSecs: null, spreadBps: null }, false).level, "FAIL");
+  for (const status of ["DIVERGENCE","STALE"]) {
+    assert.equal(evaluateOracleSourceCheck("Real guard",{status},false).level,"FAIL");
+  }
   assert.equal(evaluateOracleSourceCheck("Sim Oracles", { status: "STALE", ageSecs: 25000, spreadBps: 0 }, true).level, "WARN");
 
   assert.equal(evaluateAccountBalanceCheck("TEST_USER_SECRET", "GABC...WXYZ", 4000, 3100).level, "PASS");
@@ -196,4 +211,73 @@ test("preflight evaluators classify PASS, WARN, and FAIL with fix commands clean
   const networks = JSON.parse(readFileSync(resolve(ROOT, "packages/math-vectors/networks.json"), "utf8"));
   const ids = collectNetworksContractIds(networks.testnet);
   assert.ok(ids.length >= 20);
+});
+
+test("preflight distinguishes a guard rejection from an observed keeper halt", () => {
+  const real = { smartAccount: "acct", cleanup: { cleanedUp: true } };
+  const vault = { smartAccount: "acct", state: "PAUSED_ORACLE_HALT" };
+  const suddenDrop = { oracleStatus: "HALT_DIVERGENCE", keeperHaltState: { vault } };
+  const sim = { smartAccount: "acct", suddenDrop };
+  assert.equal(evaluateLastRunCheck(real, sim).level, "PASS");
+  assert.equal(evaluateLastRunCheck({}, sim).level, "WARN");
+  assert.equal(evaluateLastRunCheck(real, { ...sim, smartAccount: "other" }).level, "WARN");
+  assert.equal(evaluateLastRunCheck(real, { ...sim, suddenDrop: { ...suddenDrop, keeperHaltState: null } }).level, "WARN");
+});
+
+
+test("D2 Testnet deployment archive matches its signed transactions and role separation", async () => {
+  const { createRequire } = await import("node:module");
+  const { TransactionBuilder, Networks, xdr, scValToNative, hash, Keypair } =
+    createRequire(new URL("../packages/sdk/package.json", import.meta.url))("@stellar/stellar-sdk");
+  const load = file => JSON.parse(readFileSync(new URL("../docs/d2/"+file+".json", import.meta.url)));
+  const r = load("release");
+  const pins = JSON.parse(readFileSync(new URL("../packages/math-vectors/networks.json",import.meta.url))).testnet;
+  assert.equal(new Set([r.keeper, r.admin, r.deployer]).size,3);
+  assert.deepEqual(r.transactions,pins.d2.transactions);
+  assert.equal(Object.keys(r.transactions).length,5);
+  for (const [name,id] of Object.entries(r.transactions)) {
+    const a=load(name);
+    const tx=TransactionBuilder.fromXDR(a.envelopeXdr,Networks.TESTNET);
+    assert.equal(tx.hash().toString("hex"),id);
+    assert.equal(tx.source,r.deployer);
+    assert.ok(Keypair.fromPublicKey(r.deployer).verify(tx.hash(),tx.signatures[0].signature()));
+    assert.equal(xdr.TransactionResult.fromXDR(a.resultXdr,"base64").result().switch().name,"txSuccess");
+    const m=xdr.TransactionMeta.fromXDR(a.resultMetaXdr,"base64").value();
+    assert.deepEqual(m.diagnosticEvents().map(d=>d.toXDR("base64")),a.diagnosticEventsXdr);
+    const op=tx.operations[0];
+    const file=name.split("-")[1];
+    if (name==="fund-keeper") {
+      assert.equal(op.destination,r.keeper);
+      assert.equal(op.startingBalance,"10.0000000");
+    } else if(name.startsWith("upload-")) {
+      assert.equal(hash(op.func.wasm()).toString("hex"),r.wasm[file]);
+    } else {
+      const create=op.func.createContractV2();
+      const policy=file==="kyroos_policy";
+      assert.equal(create.executable().wasmHash().toString("hex"),r.wasm[file]);
+      assert.equal(scValToNative(m.sorobanMeta().returnValue()),policy?pins.d2.policy:pins.d2.protector);
+      assert.deepEqual(create.constructorArgs().map(v=>scValToNative(v)),policy?
+        [pins.kyroos.dualOracleGuard,pins.d2.admin,[pins.blendV2.pool],[pins.kyroos.swapAdapter]]:
+        [pins.d2.policy,pins.kyroos.dualOracleGuard]);
+    }
+  }
+});
+
+test("historical oracle check counts distinct fresh timestamps and handles extra Reflector observations", async () => {
+  const { assessHistory } = await import("./oracle-history.mjs");
+  const sample = JSON.parse(readFileSync(new URL("../docs/d2/feeds-6396691.json", import.meta.url)));
+  const now = Date.parse(sample.time) / 1000;
+  const inspect = rows => assessHistory(rows, now, sample.guard.min_ticks, Number(sample.guard.max_age_secs));
+  const ticks = rows => rows.map(t => ({ ts: t.timestamp, p14: BigInt(t.price) }));
+  const r = ticks(sample.USDC.reflector);
+  assert.ok(r.length > sample.guard.min_ticks);
+  assert.equal(inspect(r).meetsHistory, true);
+  const stale = ticks(sample.USDC.redstone);
+  assert.equal(inspect(stale).fresh, 4);
+  assert.equal(inspect(stale).meetsHistory, false);
+  assert.equal(inspect([...r, stale[0]]).meetsHistory, false);
+  assert.equal(inspect([...r, null]).meetsHistory, false);
+  assert.equal(inspect(Array(6).fill(r[0])).meetsHistory, false);
+  assert.equal(inspect(r.slice(0, 5)).meetsHistory, false);
+  assert.equal(inspect([...r, { ...r[0], ts: now + 1 }]).meetsHistory, false);
 });

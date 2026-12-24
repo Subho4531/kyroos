@@ -16,6 +16,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import type { TranslationDict } from "@/i18n";
 
 interface Props {
+  now: number;
   t: TranslationDict;
   history: OracleHistorySnapshot | null;
   loading: boolean;
@@ -44,12 +45,19 @@ function formatTickTime(tsSecs: number): string {
   return `${String(d.getUTCHours()).padStart(2, "0")}:${String(d.getUTCMinutes()).padStart(2, "0")}`;
 }
 
-export function OraclePanel({ t, history, loading }: Props) {
+export function OraclePanel({ t, history, loading, now }: Props) {
   const [selectedAsset, setSelectedAsset] = useState<MainOracleAsset>("XLM");
   const assets: MainOracleAsset[] = ["XLM", "USDC"];
 
-  const report: OracleAssetReport | null = history?.assets[selectedAsset] ?? null;
-  const maxDevBps = history?.maxDevBps ?? 300n;
+  const raw = history?.assets[selectedAsset];
+  const elapsed = history ? Math.max(0, Math.floor((now-history.fetchedAt)/1000)) : 0;
+  const age = (seconds?:number|null) => seconds == null ? null : seconds + elapsed;
+  const stale = (seconds?:number|null) => history?.maxAgeSecs != null && seconds != null && seconds > history.maxAgeSecs;
+  const report: OracleAssetReport | null = raw ? {
+    ...raw, ageSecs:age(raw.ageSecs), primaryAgeSecs:age(raw.primaryAgeSecs),
+    secondaryAgeSecs:age(raw.secondaryAgeSecs),
+    status:raw.status==="OK" && stale(age(raw.ageSecs)) ? "STALE" : raw.status,
+  } : null;
 
   const chartData = useMemo(() => {
     if (!report) return [];
@@ -77,33 +85,36 @@ export function OraclePanel({ t, history, loading }: Props) {
   }> = report
     ? [
         {
-          source: "DualOracleGuard (Kyroos)",
-          price: fmtUsd14(report.guardPrice14, t.unavailable),
+          source: "Kyroos guard",
+          price: report.status === "OK" ? fmtUsd14(report.guardPrice14, t.unavailable) : t.unavailable,
           age: report.ageSecs !== null ? `${report.ageSecs}s` : t.unavailable,
           spread: report.spreadBps !== null ? `${report.spreadBps} bps` : t.unavailable,
           status: report.status,
         },
         {
           source: report.primarySourceName,
+          tag: report.primaryRaw ? "Raw " + report.primaryRaw : undefined,
           price: fmtUsd14(report.primaryPrice14, t.unavailable),
-          age: report.ageSecs !== null ? `${report.ageSecs}s` : t.unavailable,
-          spread: "Reference",
-          status: report.primaryPrice14 && report.primaryPrice14 > 0n ? "OK" : "UNAVAILABLE",
+          age: report.primaryAgeSecs != null ? `${report.primaryAgeSecs}s` : t.unavailable,
+          spread: "Spot",
+          status: stale(report.primaryAgeSecs) || report.errorDetail?.includes("#1101")
+            ? "STALE"
+            : report.primaryAgeSecs != null && report.primaryPrice14 && report.primaryPrice14 > 0n
+              ? "OK"
+              : "UNAVAILABLE",
         },
         {
           source: report.secondarySourceName,
+          tag: report.secondaryRaw ? "Raw " + report.secondaryRaw : undefined,
           price: fmtUsd14(report.secondaryPrice14, t.unavailable),
-          age: report.ageSecs !== null ? `${report.ageSecs}s` : t.unavailable,
-          spread: report.spreadBps !== null ? `${report.spreadBps} bps` : t.unavailable,
-          status: report.secondaryPrice14 && report.secondaryPrice14 > 0n ? "OK" : "UNAVAILABLE",
-        },
-        {
-          source: "Real Blend Pool Oracle",
-          tag: t.skewedOracleLabel,
-          price: fmtUsd14(report.blendPoolOracle14, t.unavailable),
-          age: "—",
-          spread: "External pool",
-          status: report.blendPoolOracle14 && report.blendPoolOracle14 > 0n ? "OK" : "UNAVAILABLE",
+          age: report.secondaryAgeSecs != null ? `${report.secondaryAgeSecs}s` : t.unavailable,
+          spread: "Spot",
+          status:
+            stale(report.secondaryAgeSecs) || report.errorDetail?.includes("#1102")
+              ? "STALE"
+              : report.secondaryAgeSecs != null && report.secondaryPrice14 && report.secondaryPrice14 > 0n
+                ? "OK"
+                : "UNAVAILABLE",
         },
       ]
     : [];
@@ -114,12 +125,11 @@ export function OraclePanel({ t, history, loading }: Props) {
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <CardTitle className="flex items-center gap-2 text-base font-semibold text-foreground">
-              <Radio className="size-4 text-emerald-600 dark:text-emerald-400" />
+              <Radio className="size-4 text-[var(--ice)]" />
               {t.oracleBarTitle}
             </CardTitle>
             <CardDescription className="mt-1 text-xs text-muted-foreground">
-              Live SEP-40 tick history for Real Blend Testnet assets. Missing or halted feeds render as {t.unavailable}{" "}
-              — never guessed. Simulation oracles live inside Crash Lab (simulation).
+              Both feeds must pass for XLM and USDC. Protection pauses if either feed is stale, missing or outside the allowed range.
             </CardDescription>
           </div>
 
@@ -135,7 +145,7 @@ export function OraclePanel({ t, history, loading }: Props) {
                     variant={active ? "default" : "ghost"}
                     className={
                       active
-                        ? "bg-emerald-600 text-white hover:bg-emerald-700 dark:bg-emerald-500 dark:text-zinc-950"
+                        ? "bg-foreground text-background hover:bg-foreground/90"
                         : "text-muted-foreground hover:text-foreground"
                     }
                     onClick={() => setSelectedAsset(asset)}
@@ -159,35 +169,45 @@ export function OraclePanel({ t, history, loading }: Props) {
         </div>
       </CardHeader>
 
-      <CardContent className="space-y-6 pt-5">
-        <div className="grid gap-3 sm:grid-cols-4">
+      <CardContent className="space-y-6">
+        {!report ? <div className="dash-stack" role="status">
+          <h2 className="text-xl font-medium">{loading ? "Checking Testnet prices…" : selectedAsset+" prices are unavailable"}</h2>
+          <p className="dash-note">Kyroos compares Reflector with RedStone. We’ll show both prices here as soon as we can verify them. You can still supply collateral or repay a loan during a price halt.</p>
+        </div> : <>
+        <div className="grid gap-3 grid-cols-2 lg:grid-cols-4">
           <div className="rounded-lg border border-border bg-muted/30 p-3">
-            <div className="text-[11px] text-muted-foreground">Guard Price ({selectedAsset})</div>
-            <div className="mt-1 text-xl font-semibold text-foreground tabular-nums">
-              {report ? fmtUsd14(report.guardPrice14, t.unavailable) : t.unavailable}
+            <div className="text-[11px] text-muted-foreground">Oracle price ({selectedAsset})</div>
+            <div className="mt-1 text-lg font-medium break-words text-foreground tabular-nums">
+              {report?.status === "OK" ? fmtUsd14(report.guardPrice14, t.unavailable) : t.unavailable}
             </div>
           </div>
           <div className="rounded-lg border border-border bg-muted/30 p-3">
-            <div className="text-[11px] text-muted-foreground">Max Feed Age</div>
-            <div className="mt-1 text-xl font-semibold text-foreground tabular-nums">
+            <div className="text-[11px] text-muted-foreground">Oldest price</div>
+            <div className="mt-1 text-lg font-medium break-words text-foreground tabular-nums">
               {report?.ageSecs !== null && report?.ageSecs !== undefined ? `${report.ageSecs}s` : t.unavailable}
             </div>
           </div>
           <div className="rounded-lg border border-border bg-muted/30 p-3">
-            <div className="text-[11px] text-muted-foreground">Cross-Source Spread</div>
-            <div className="mt-1 text-xl font-semibold text-foreground tabular-nums">
+            <div className="text-[11px] text-muted-foreground">Price difference</div>
+            <div className="mt-1 text-lg font-medium break-words text-foreground tabular-nums">
               {report?.spreadBps !== null && report?.spreadBps !== undefined
                 ? `${report.spreadBps} bps`
                 : t.unavailable}
             </div>
-            <div className="text-[11px] text-muted-foreground tabular-nums">Band max: {maxDevBps.toString()} bps</div>
+            <div className="text-[11px] text-muted-foreground tabular-nums">Band max: {history ? `${history.maxDevBps} bps` : t.unavailable}</div>
           </div>
           <div className="rounded-lg border border-border bg-muted/30 p-3">
-            <div className="text-[11px] text-muted-foreground">Gate Status</div>
-            <div className="mt-1 text-xl font-semibold text-foreground">{report?.status ?? "UNAVAILABLE"}</div>
+            <div className="text-[11px] text-muted-foreground">Price checks</div>
+            <div className="mt-1 text-lg font-medium break-words text-foreground">{report?.status ?? "UNAVAILABLE"}</div>
             {report?.errorDetail && report.status !== "OK" && (
               <div className="truncate text-[11px] text-amber-600 dark:text-amber-400" title={report.errorDetail}>
-                Fail-closed guard active
+                {report.errorDetail.includes("#1102")
+                  ? "RedStone feed stale (#1102)"
+                  : report.errorDetail.includes("#1101")
+                    ? "Reflector feed stale (#1101)"
+                    : report.errorDetail.includes("#1105")
+                      ? "Oracle divergence (#1105)"
+                      : report.errorDetail.includes("#1103") ? "Too few price observations (#1103)" : "Protection paused"}
               </div>
             )}
           </div>
@@ -195,10 +215,10 @@ export function OraclePanel({ t, history, loading }: Props) {
 
         <div className="rounded-lg border border-border bg-background p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="font-medium text-foreground">{selectedAsset} Real Tick History (UTC)</span>
-            <div className="flex items-center gap-4 text-[11px] text-muted-foreground">
+            <span className="font-medium text-foreground">{selectedAsset} price history (UTC)</span>
+            <div className="flex flex-wrap items-center gap-4 text-[11px] text-muted-foreground">
               <span className="inline-flex items-center gap-1.5">
-                <span className="size-2 rounded-full bg-emerald-500" />
+                <span className="size-2 rounded-full bg-[var(--ice)]" />
                 {report?.primarySourceName ?? "Reflector CEX/DEX"}
               </span>
               <span className="inline-flex items-center gap-1.5">
@@ -238,7 +258,7 @@ export function OraclePanel({ t, history, loading }: Props) {
                     type="monotone"
                     dataKey="primary"
                     name={report?.primarySourceName ?? "Primary"}
-                    stroke="#10b981"
+                    stroke="var(--ice)"
                     strokeWidth={2}
                     dot={{ r: 3.5 }}
                     connectNulls
@@ -282,7 +302,7 @@ export function OraclePanel({ t, history, loading }: Props) {
                     <td className="px-2.5 py-3 font-medium text-foreground sm:px-4">
                       <span>{r.source}</span>
                       {r.tag && (
-                        <Badge variant="outline" className="ml-1.5 border-amber-500/30 bg-amber-500/10 text-[10px] text-amber-600 dark:text-amber-400">
+                        <Badge variant="outline" className="mt-1 block w-fit border-0 p-0 font-mono text-[10px] text-muted-foreground">
                           {r.tag}
                         </Badge>
                       )}
@@ -307,6 +327,7 @@ export function OraclePanel({ t, history, loading }: Props) {
             </tbody>
           </table>
         </div>
+        </>}
       </CardContent>
     </Card>
   );

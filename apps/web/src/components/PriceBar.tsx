@@ -14,8 +14,6 @@ interface Props {
   pSecSpot14?: bigint | null;
   refAgeSecs?: number | null;
   secAgeSecs?: number | null;
-  blendPoolOracle14?: bigint | null;
-  blendPoolOracleSynced?: boolean;
   oracleStatus?: OracleStatusKind;
   maxDevBps: bigint;
   bandOkLabel: string;
@@ -30,8 +28,6 @@ export function PriceBar({
   pSecSpot14,
   refAgeSecs,
   secAgeSecs,
-  blendPoolOracle14,
-  blendPoolOracleSynced,
   oracleStatus,
   maxDevBps,
   bandOkLabel,
@@ -42,7 +38,6 @@ export function PriceBar({
     pSec14,
     pRefSpot14,
     pSecSpot14,
-    blendPoolOracle14,
     oracleStatus,
     maxDevBps,
   });
@@ -111,23 +106,6 @@ export function PriceBar({
           </div>
         </div>
 
-        <div className="flex items-center justify-between rounded-lg border border-zinc-800 bg-[#141416] px-3 py-2 text-xs">
-          <span className="text-zinc-400">
-            Blend Pool Oracle ({blendPoolOracleSynced ? "synced · simulation" : "unsynced · static"})
-          </span>
-          <strong
-            className={`tabular-nums ${
-              s.blendDisplay === "Unavailable"
-                ? "text-red-400"
-                : blendPoolOracleSynced
-                  ? "text-emerald-400"
-                  : "text-amber-400"
-            }`}
-          >
-            {s.blendDisplay}
-          </strong>
-        </div>
-
         <Progress
           value={s.spreadPct}
           className={`h-1.5 bg-zinc-800 ${s.isOk ? "[&_[data-slot=progress-indicator]]:bg-emerald-500" : "[&_[data-slot=progress-indicator]]:bg-red-500"}`}
@@ -139,7 +117,7 @@ export function PriceBar({
           Spread: <strong className="text-zinc-200">{s.devBps !== null ? `${s.devBps} bps` : "Unavailable"}</strong>
         </span>
         <span>
-          Max Guard Band: <strong className="text-zinc-200">{maxDevBps.toString()} bps</strong>
+          Max price difference: <strong className="text-zinc-200">{maxDevBps.toString()} bps</strong>
         </span>
       </CardFooter>
     </Card>

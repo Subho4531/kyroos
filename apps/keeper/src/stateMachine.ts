@@ -1,13 +1,35 @@
 import { createHash } from "node:crypto";
-import { checkOracleBand } from "@kyroos/sdk";
+import { checkOracleBand, type LivePolicyView } from "@kyroos/sdk";
 import type { KeeperState } from "./db.js";
 
 export const MAX_CPU_INSTRUCTIONS = 400_000_000;
 export const MAX_ACCOUNTS_PER_LEDGER = 2;
 
+type RuleBudget = Pick<LivePolicyView, "reserveOnly" | "minUsdcBalance" | "maxRepayPerAction" |
+  "dailyCap" | "dailyRepaid" | "windowStartLedger">;
+
+// Mirror the policy window in ledgers. Only the signed rule can disable sales.
+export function reserveAllowance(balance: bigint, rule: RuleBudget | null, ledger: number) {
+  if (!rule?.reserveOnly) return { reserveUsdc7: balance };
+  const minimum = rule.minUsdcBalance;
+  const used = ledger - rule.windowStartLedger >= 17_280 ? 0n : rule.dailyRepaid;
+  const daily = rule.dailyCap - used;
+  const surplus = balance - minimum;
+  const cap = daily < rule.maxRepayPerAction ? daily : rule.maxRepayPerAction;
+  if (minimum < 0n || used < 0n || !Number.isSafeInteger(rule.windowStartLedger)) {
+    return { reserveUsdc7: 0n, reserveStop: "InvalidReserveSettings" };
+  }
+  if (surplus <= 0n) return { reserveUsdc7: 0n, reserveStop: "MinimumBalance" };
+  if (cap <= 0n) return { reserveUsdc7: 0n, reserveStop: "DailyCapExhausted" };
+  return { reserveUsdc7: surplus < cap ? surplus : cap };
+}
+
 export interface MonitoredVault {
+  reserveStop?: string;
   smartAccount: string;
   hf7: bigint;
+  guardOk?: boolean;
+  reserveUsdc7?: bigint;
   triggerHf7: bigint;
   warnMargin7: bigint;
   lastActionLedger: number;
@@ -67,6 +89,8 @@ export function evaluateOracleHealth(o: OracleSnapshot): { ok: boolean; reason: 
     o.pSec14 === null ||
     o.tsRef === null ||
     o.tsSec === null ||
+    o.tsSec > o.nowSecs || o.tsRef > o.nowSecs ||
+    o.tsSec <= 0 || o.tsRef <= 0 ||
     o.pRef14 <= 0n ||
     o.pSec14 <= 0n
   ) {
@@ -109,14 +133,14 @@ export function evaluateVaultDecisions(
     const effTrigger = computeStaggeredTrigger7(v.smartAccount, v.triggerHf7);
     const actionId = buildDeterministicActionId(v.smartAccount, currentLedger, v.cooldownLedgers);
 
-    if (!oracleCheck.ok) {
+    if (!oracleCheck.ok || v.guardOk === false) {
       decisions.push({
         smartAccount: v.smartAccount,
         nextState: "PAUSED_ORACLE_HALT",
         effectiveTrigger7: effTrigger,
         shouldAct: false,
         actionId,
-        reason: oracleCheck.reason,
+        reason: oracleCheck.ok ? "GuardUnavailable" : oracleCheck.reason,
       });
       continue;
     }
@@ -148,7 +172,16 @@ export function evaluateVaultDecisions(
       continue;
     }
 
-    if (v.estSwapCostBps > v.maxCostBps) {
+    if (v.reserveStop && v.hf7 <= v.triggerHf7) {
+      decisions.push({
+        smartAccount: v.smartAccount, nextState: "WARN", effectiveTrigger7: effTrigger,
+        shouldAct: false, actionId, reason: v.reserveStop,
+      });
+      continue;
+    }
+
+    // A swap limit must not prevent a reserve-first repayment.
+    if (v.hf7 <= v.triggerHf7 && (v.reserveUsdc7 ?? 0n) === 0n && v.estSwapCostBps > v.maxCostBps) {
       decisions.push({
         smartAccount: v.smartAccount,
         nextState: "REFUSED_THIN_POOL",
@@ -160,7 +193,9 @@ export function evaluateVaultDecisions(
       continue;
     }
 
-    if (v.hf7 <= effTrigger) {
+    // The staggered band gives early warning. Only the owner's actual trigger
+    // permits execution, otherwise #1205 would consume the deduplication slot.
+    if (v.hf7 <= v.triggerHf7) {
       if (actedThisLedger >= MAX_ACCOUNTS_PER_LEDGER) {
         decisions.push({
           smartAccount: v.smartAccount,
@@ -206,7 +241,7 @@ export function evaluateVaultDecisions(
         effectiveTrigger7: effTrigger,
         shouldAct: true,
         actionId,
-        reason: `HF ${v.hf7} <= staggered trigger ${effTrigger}`,
+        reason: `HF ${v.hf7} <= policy trigger ${v.triggerHf7}`,
       });
       continue;
     }

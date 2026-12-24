@@ -11,7 +11,7 @@ export interface KeeperStatusSnapshot {
   uptimeSecs: number;
   keeperPublicKey?: string | null;
   executionEnabled?: boolean;
-  simulationCrashPaused?: boolean;
+  simulationMode?: boolean;
   watchedCount?: number;
   contracts?: Record<string, string>;
   xlmPrice?: {
@@ -25,8 +25,6 @@ export interface KeeperStatusSnapshot {
 export interface KeeperActionHandlers {
   registerAccount?: (payload: { smartAccount: string; ruleId?: number | null; label?: string }) => Promise<unknown>;
   protectAccount?: (payload: { smartAccount: string; dryRun?: boolean }) => Promise<unknown>;
-  setSimulationCrashPaused?: (paused: boolean) => Promise<{ simulationCrashPaused: boolean }>;
-  refreshSimulationOracles?: () => Promise<{ xlmPrice7: string; usdcPrice7: string; txA: string; txB: string }>;
 }
 
 export function structuredLog(
@@ -65,6 +63,17 @@ function safeBearerMatch(authHeader: string | undefined, expectedToken: string):
   const expected = Buffer.from(expectedToken, "utf8");
   if (actual.length !== expected.length) return false;
   return timingSafeEqual(actual, expected);
+}
+
+export const MAX_JSON_BODY_BYTES = 65_536;
+export const JSON_BODY_TIMEOUT_MS = 10_000;
+
+class HttpBodyError extends Error {
+  readonly statusCode: number;
+  constructor(message: string, statusCode: number) {
+    super(message);
+    this.statusCode = statusCode;
+  }
 }
 
 export class KeeperFeedServer {
@@ -210,8 +219,30 @@ export class KeeperFeedServer {
 
   private async readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
     const chunks: Buffer[] = [];
-    for await (const chunk of req) {
-      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    let totalBytes = 0;
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      req.destroy(new HttpBodyError(`Request body timed out after ${JSON_BODY_TIMEOUT_MS}ms`, 408));
+    }, JSON_BODY_TIMEOUT_MS);
+    try {
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > MAX_JSON_BODY_BYTES) {
+          req.resume();
+          throw new HttpBodyError(`Request body exceeds ${MAX_JSON_BODY_BYTES} byte limit`, 413);
+        }
+        chunks.push(buf);
+      }
+    } catch (err) {
+      if (err instanceof HttpBodyError) throw err;
+      if (timedOut) {
+        throw new HttpBodyError(`Request body timed out after ${JSON_BODY_TIMEOUT_MS}ms`, 408);
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
     }
     const raw = Buffer.concat(chunks).toString("utf8").trim();
     return raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
@@ -275,6 +306,7 @@ export class KeeperFeedServer {
           res.end(JSON.stringify(result));
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const status = err instanceof HttpBodyError ? err.statusCode : 400;
           structuredLog("error", reqId, "http.accounts", msg);
           this.db.recordError({
             reqId,
@@ -283,7 +315,7 @@ export class KeeperFeedServer {
             ledger: this.getStatus().latestLedger,
             createdAt: Date.now(),
           });
-          res.writeHead(400, { "content-type": "application/json" });
+          res.writeHead(status, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: msg, reqId }));
         }
       })();
@@ -294,18 +326,19 @@ export class KeeperFeedServer {
       void (async () => {
         try {
           const body = await this.readJsonBody(req);
-          const result = await this.handlers.protectAccount!({
-            smartAccount: String(body.smartAccount ?? ""),
-            dryRun: Boolean(body.dryRun),
-          });
+          const state = this.getStatus();
+          const dryRun = body.dryRun !== false || state.mode !== "LIVE" || state.executionEnabled !== true;
+          const result = await this.handlers.protectAccount!({ smartAccount: String(body.smartAccount ?? ""), dryRun });
+          const json = JSON.stringify(result, (_, value) => typeof value === "bigint" ? value.toString() : value);
           structuredLog("info", reqId, "http.protect", "Handled manual protect request", {
             smartAccount: String(body.smartAccount ?? ""),
-            dryRun: Boolean(body.dryRun),
+            dryRun,
           });
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify(result));
+          res.end(json);
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
+          const status = err instanceof HttpBodyError ? err.statusCode : 400;
           structuredLog("error", reqId, "http.protect", msg);
           this.db.recordError({
             reqId,
@@ -314,78 +347,7 @@ export class KeeperFeedServer {
             ledger: this.getStatus().latestLedger,
             createdAt: Date.now(),
           });
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: msg, reqId }));
-        }
-      })();
-      return;
-    }
-
-    if (req.method === "POST" && url === "/api/simulation-oracle/pause" && this.handlers.setSimulationCrashPaused) {
-      void (async () => {
-        try {
-          const body = await this.readJsonBody(req);
-          const result = await this.handlers.setSimulationCrashPaused!(Boolean(body.paused));
-          structuredLog("info", reqId, "http.simulation.pause", "Updated simulation crash pause flag", {
-            paused: Boolean(body.paused),
-          });
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify(result));
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          structuredLog("error", reqId, "http.simulation.pause", msg);
-          this.db.recordError({
-            reqId,
-            scope: "http.simulation.pause",
-            message: msg,
-            ledger: this.getStatus().latestLedger,
-            createdAt: Date.now(),
-          });
-          res.writeHead(400, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: msg, reqId }));
-        }
-      })();
-      return;
-    }
-
-    if (req.method === "POST" && url === "/api/simulation/refresh-oracles") {
-      const net = (process.env.KYROOS_NETWORK ?? process.env.STELLAR_NETWORK ?? "testnet").toLowerCase();
-      if (net === "mainnet") {
-        const msg = "Simulation oracle refresh endpoint is Testnet-only";
-        structuredLog("warn", reqId, "http.simulation.refresh", msg);
-        this.db.recordError({
-          reqId,
-          scope: "http.simulation.refresh",
-          message: msg,
-          ledger: this.getStatus().latestLedger,
-          createdAt: Date.now(),
-        });
-        res.writeHead(403, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: msg, reqId }));
-        return;
-      }
-      if (!this.handlers.refreshSimulationOracles) {
-        res.writeHead(501, { "content-type": "application/json" });
-        res.end(JSON.stringify({ error: "Simulation oracle refresh handler not configured", reqId }));
-        return;
-      }
-      void (async () => {
-        try {
-          const result = await this.handlers.refreshSimulationOracles!();
-          structuredLog("info", reqId, "http.simulation.refresh", "Refreshed simulation oracle ticks");
-          res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify(result));
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          structuredLog("error", reqId, "http.simulation.refresh", msg);
-          this.db.recordError({
-            reqId,
-            scope: "http.simulation.refresh",
-            message: msg,
-            ledger: this.getStatus().latestLedger,
-            createdAt: Date.now(),
-          });
-          res.writeHead(400, { "content-type": "application/json" });
+          res.writeHead(status, { "content-type": "application/json" });
           res.end(JSON.stringify({ error: msg, reqId }));
         }
       })();

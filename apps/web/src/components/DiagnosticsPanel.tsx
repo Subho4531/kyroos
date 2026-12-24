@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { Activity, AlertTriangle, CheckCircle2, ExternalLink, RefreshCw, ShieldAlert } from "lucide-react";
-import { getTestnetConfig, type LiveTestnetSnapshot, type OracleHistorySnapshot } from "@kyroos/sdk";
+import { fetchWithTimeout, getTestnetConfig, type LiveTestnetSnapshot, type OracleHistorySnapshot } from "@kyroos/sdk";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -26,7 +26,6 @@ interface KeeperDiagnosticsPayload {
   rpcEndpoint: string;
   lastRoundMs: number;
   uptimeSecs: number;
-  simulationCrashPaused?: boolean;
   recentErrors?: KeeperDiagnosticError[];
   errorCount20?: number;
 }
@@ -62,7 +61,7 @@ export function DiagnosticsPanel({ t, realSnapshot, oracleHistory, keeperOnline,
   const loadDiagnostics = useCallback(async () => {
     setBusy(true);
     try {
-      const resp = await fetch(`${KEEPER_URL}/api/diagnostics`);
+      const resp = await fetchWithTimeout(`${KEEPER_URL}/api/diagnostics`);
       if (!resp.ok) {
         setFetchErr(`Keeper diagnostics returned HTTP ${resp.status}`);
         setDiag(null);
@@ -85,7 +84,6 @@ export function DiagnosticsPanel({ t, realSnapshot, oracleHistory, keeperOnline,
 
   const xlmRep = oracleHistory?.assets.XLM;
   const usdcRep = oracleHistory?.assets.USDC;
-  const simGuard = oracleHistory?.simulationGuardStatus;
 
   const checks: Array<{
     name: string;
@@ -115,7 +113,7 @@ export function DiagnosticsPanel({ t, realSnapshot, oracleHistory, keeperOnline,
       fix: "Start dry-run keeper: KEEPER_EXECUTE=false pnpm --filter @kyroos/keeper start",
     },
     {
-      name: "Real Guard XLM (Reflector / RedStone)",
+      name: "Oracle check XLM (Reflector / RedStone)",
       level: xlmRep?.status === "OK" ? "PASS" : xlmRep?.status === "UNAVAILABLE" ? "FAIL" : "WARN",
       detail: xlmRep
         ? `status=${xlmRep.status} · age=${xlmRep.ageSecs ?? "—"}s · spread=${xlmRep.spreadBps ?? "—"} bps`
@@ -123,20 +121,12 @@ export function DiagnosticsPanel({ t, realSnapshot, oracleHistory, keeperOnline,
       fix: "Inspect live feed staleness with: node scripts/check-oracles.mjs",
     },
     {
-      name: "Real Guard USDC (Reflector / RedStone)",
+      name: "Oracle check USDC (Reflector / RedStone)",
       level: usdcRep?.status === "OK" ? "PASS" : usdcRep?.status === "UNAVAILABLE" ? "FAIL" : "WARN",
       detail: usdcRep
         ? `status=${usdcRep.status} · age=${usdcRep.ageSecs ?? "—"}s · spread=${usdcRep.spreadBps ?? "—"} bps`
         : "Oracle snapshot unavailable",
       fix: "Run node scripts/check-oracles.mjs",
-    },
-    {
-      name: "Crash Lab Simulation Oracles",
-      level: simGuard?.status === "OK" ? "PASS" : "WARN",
-      detail: simGuard
-        ? `status=${simGuard.status} · age=${simGuard.ageSecs ?? "—"}s · spread=${simGuard.spreadBps ?? "—"} bps`
-        : "Simulation oracle status pending",
-      fix: "Use Refresh Simulation Oracle Prices in Guard -> Crash Lab (simulation)",
     },
     {
       name: "Real Blend Pool (CCEBVD...)",
@@ -154,18 +144,12 @@ export function DiagnosticsPanel({ t, realSnapshot, oracleHistory, keeperOnline,
     ["KyroosPolicy (real)", cfg.kyroos.kyroosPolicy],
     ["KyroosProtector (real)", cfg.kyroos.kyroosProtector],
     ["Real Blend Pool (Testnet)", cfg.blendV2.pool],
-    ["Simulation Oracle A", cfg.kyroos.simulationOracleA],
-    ["Simulation Oracle B", cfg.kyroos.simulationOracleB],
-    ["Simulation Guard", cfg.kyroos.simulationDualOracleGuard],
-    ["Simulation Pool", cfg.kyroos.simulationPool],
-    ["Simulation Policy", cfg.kyroos.simulationKyroosPolicy],
-    ["Simulation Protector", cfg.kyroos.simulationKyroosProtector],
   ];
 
   const recentErrors = diag?.recentErrors ?? [];
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5 [overflow-wrap:anywhere]">
       <Card className="border-border bg-card">
         <CardHeader className="border-b border-border pb-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -274,13 +258,13 @@ export function DiagnosticsPanel({ t, realSnapshot, oracleHistory, keeperOnline,
             Configured Stellar Testnet Contracts ({contractEntries.filter((e) => Boolean(e[1])).length})
           </CardTitle>
         </CardHeader>
-        <CardContent className="grid gap-2 p-4 sm:grid-cols-2">
+        <CardContent className="grid min-w-0 grid-cols-1 gap-2 p-4 sm:grid-cols-2">
           {contractEntries
             .filter((entry): entry is [string, string] => Boolean(entry[1]))
             .map(([label, id]) => (
               <div
                 key={label}
-                className="flex items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs"
+                className="flex min-w-0 items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs"
               >
                 <div className="min-w-0">
                   <div className="font-medium text-foreground">{label}</div>

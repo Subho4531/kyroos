@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { Keypair } from "@stellar/stellar-sdk";
+import { Keypair, rpc, nativeToScVal, scValToNative } from "@stellar/stellar-sdk";
 import {
+  classifyOracleReportStatus,
+  fetchLiveTestnetSnapshot,
+  fetchTokenBalances7,
+  parseChainlinkRound18,
   buildScheduleVdaCsv,
   computePositionThresholds,
   deriveKyroosAccountSalt,
@@ -9,6 +13,8 @@ import {
   encodeAuthPayloadV08,
   encodeBlendRequests,
   encodeKyroosAccountParams,
+  decodeReserveSettings,
+  validatePolicyDraft,
   encodeProtectParams,
   encodeSignerDelegated,
   estimateContractCallFeeXlm7,
@@ -19,7 +25,7 @@ import {
   predictCustomContractId,
   resolveOracleStatusFromPair,
   simulateProtectPermissionlessClient,
-  syncTestnetSimulationOracle,
+
   buildDepositAssetToSmartAccountXdr,
   buildRestoreFootprintXdr,
 } from "../dist/index.js";
@@ -32,18 +38,11 @@ test("getTestnetConfig loads pinned Kyroos Testnet deployment IDs", () => {
   assert.ok(cfg.kyroos.redstoneSep40Adapter.startsWith("C"));
   assert.ok(cfg.kyroos.swapAdapter.startsWith("C"));
   assert.equal(cfg.blendV2.pool, "CCEBVDYM32YNYCVNRXQKDFFPISJJCV557CDZEIRBEE4NCV4KHPQ44HGF");
-  assert.ok(cfg.kyroos.simulationOracleA?.startsWith("C"));
-  assert.ok(cfg.kyroos.simulationOracleB?.startsWith("C"));
-  assert.ok(cfg.kyroos.simulationDualOracleGuard?.startsWith("C"));
-  assert.ok(cfg.kyroos.simulationPool?.startsWith("C"));
-  assert.ok(cfg.kyroos.simulationSwapAdapter?.startsWith("C"));
-  assert.ok(cfg.kyroos.simulationKyroosPolicy?.startsWith("C"));
-  assert.ok(cfg.kyroos.simulationKyroosProtector?.startsWith("C"));
 });
 
 test("encodeKyroosAccountParams produces canonically sorted ScMap entries", () => {
   const cfg = getTestnetConfig();
-  const sc = encodeKyroosAccountParams({
+  const legacy = {
     protector: cfg.kyroos.kyroosProtector,
     blendPool: cfg.blendV2.pool,
     swapAdapter: cfg.kyroos.swapAdapter,
@@ -55,12 +54,31 @@ test("encodeKyroosAccountParams produces canonically sorted ScMap entries", () =
     maxRepayPerAction: 50_000_000_000n,
     dailyCap: 100_000_000_000n,
     cooldownLedgers: 12,
-  });
+  };
+  const sc = encodeKyroosAccountParams(legacy);
   const mapEntries = sc.map();
   assert.equal(mapEntries.length, 11);
   const keys = mapEntries.map((e) => e.key().sym().toString());
   const sortedKeys = [...keys].sort();
   assert.deepEqual(keys, sortedKeys);
+  assert.equal(decodeReserveSettings(scValToNative(sc)), null);
+  for (const settings of [
+    { minUsdcBalance: 99_999_999_999_999_999n, reserveOnly: true },
+    { minUsdcBalance: 0n, reserveOnly: true },
+    { minUsdcBalance: 0n, reserveOnly: false },
+  ]) {
+    const encoded = encodeKyroosAccountParams({ ...legacy, ...settings });
+    const fields = encoded.map().map(entry => entry.key().sym().toString());
+    assert.equal(fields.length, 13);
+    assert.deepEqual(fields, [...fields].sort());
+    assert.deepEqual(decodeReserveSettings(scValToNative(encoded)), settings);
+  }
+  for (const settings of [
+    { reserveOnly: true }, { minUsdcBalance: 1n },
+    { minUsdcBalance: 1n, reserveOnly: false },
+    { minUsdcBalance: -1n, reserveOnly: true },
+    { minUsdcBalance: 1n << 127n, reserveOnly: true },
+  ]) assert.throws(() => encodeKyroosAccountParams({ ...legacy, ...settings }), /minimum/);
 });
 
 test("encodeProtectParams, encodeBlendRequests, and encodeAuthPayloadV08 serialize cleanly", () => {
@@ -218,50 +236,156 @@ test("downscalePrice14To converts DualOracleGuard 14-decimal p_min_14 to 7 decim
   assert.throws(() => downscalePrice14To(11_723_511_000_000n, 15));
 });
 
-test("syncTestnetSimulationOracle refuses shared mockOracle and halts cleanly when DualOracleGuard fails", async () => {
+test("SDK has no controlled price writer", async () => {
+  const sdk = await import("../dist/index.js");
+  assert.equal("syncTestnetSimulationOracle" in sdk, false);
+  assert.equal("refreshSimulationOracleTicks" in sdk, false);
+});
+
+test("failed balance reads never become zero balances", async (t) => {
+  t.mock.method(rpc.Server.prototype, "simulateTransaction", async () => { throw new Error("RPC offline"); });
+  await assert.rejects(fetchTokenBalances7(getTestnetConfig().tokens.xlmSac), /RPC offline/);
+});
+
+test("only a classic account without a USDC trustline has a known zero USDC balance", async (t) => {
+  let calls = 0;
+  t.mock.method(rpc.Server.prototype, "simulateTransaction", async () => {
+    if (++calls % 2 === 0) return { error: "HostError: Error(Contract, #13)" };
+    return { transactionData: {}, result: { retval: nativeToScVal(25n) } };
+  });
+  const classic = Keypair.random().publicKey();
+  assert.deepEqual(await fetchTokenBalances7(classic), { xlm7: 25n, usdc7: 0n });
+  await assert.rejects(fetchTokenBalances7(getTestnetConfig().tokens.xlmSac), /#13/);
+});
+
+test("missing pool status and guard thresholds never default to active or 300 bps", async (t) => {
+  t.mock.method(globalThis, "fetch", async () => Response.json({ result: { sequence: 42 } }));
+  let guardAvailable = true;
+  t.mock.method(rpc.Server.prototype, "simulateTransaction", async () => {
+    // A guard config can never stand in for a valid pool config.
+    const retval = nativeToScVal(guardAvailable ? { max_dev_bps: 250n } : null);
+    return { transactionData: {}, result: { retval } };
+  });
+  await assert.rejects(fetchLiveTestnetSnapshot(), /Pool status unavailable/);
+  guardAvailable = false;
+  await assert.rejects(fetchLiveTestnetSnapshot(), /Guard configuration unavailable/);
+});
+
+test("classifyOracleReportStatus maps #1101 and #1102 to STALE instead of UNAVAILABLE", () => {
+  const base = { pA14: 100n, pB14: 100n, spreadBps: 0, maxDevBps: 300n };
+  assert.equal(classifyOracleReportStatus({ ...base, guardErr: "HostError: Error(Contract, #1101)" }), "STALE");
+  assert.equal(classifyOracleReportStatus({ ...base, guardErr: "HostError: Error(Contract, #1102)" }), "STALE");
+  assert.equal(classifyOracleReportStatus({ ...base, guardErr: "HostError: Error(Contract, #1105)" }), "DIVERGENCE");
+  assert.equal(classifyOracleReportStatus({ ...base, guardErr: null }), "OK");
+  assert.equal(classifyOracleReportStatus({ ...base, pB14: null, guardErr: "HostError: Error(Contract, #1102)" }), "UNAVAILABLE");
+});
+
+test("parseChainlinkRound18 rescales 18-decimal answers to 14 decimals using integer math", () => {
+  const parsed = parseChainlinkRound18(
+    { answer: "999950585709853800", timestamp: "1797710609", round_id: "95" },
+    1797776380,
+  );
+  assert.deepEqual(parsed, {
+    price14: 99995058570985n,
+    tsSecs: 1797710609,
+    ageSecs: 65771,
+    roundId: "95",
+  });
+  assert.equal(parseChainlinkRound18({ answer: "0", timestamp: "1797710609" }, 1797776380), null);
+  assert.equal(parseChainlinkRound18(null, 1797776380), null);
+});
+
+test("market reads fail closed on substituted source or weakened limits", async () => {
+  const { checkMarketSources, getTestnetConfig } = await import("../dist/index.js");
   const cfg = getTestnetConfig();
-  const kp = Keypair.random();
+  const valid = {reflector:cfg.oracles.reflectorExternalCexDex, secondary:cfg.kyroos.redstoneSep40Adapter,
+    min_ticks:6,max_age_secs:21600n,max_dev_bps:300n};
+  checkMarketSources(valid);
+  for (const change of [{secondary:cfg.blendV2.pool}, {reflector:cfg.blendV2.pool},
+      {min_ticks:5},{max_age_secs:21601n},{max_dev_bps:301n}]) {
+    assert.throws(() => checkMarketSources({...valid,...change}));
+  }
+});
 
-  await assert.rejects(
-    syncTestnetSimulationOracle({ signerKeypair: kp, simulationOracleId: cfg.blendV2.mockOracle }),
-    /Refusing to write to shared Blend mockOracle/,
-  );
+test("signed minimum rejects incomplete or malformed policy reads and invalid drafts", () => {
+  for (const raw of [
+    { reserve_only: true }, { min_usdc_balance: 1n },
+    { reserve_only: "true", min_usdc_balance: 0n },
+    { reserve_only: false, min_usdc_balance: 5n },
+    { reserve_only: true, min_usdc_balance: -1n },
+  ]) assert.throws(() => decodeReserveSettings(raw), /minimum/);
+  const draft = {
+    smartAccount: "owner", triggerHf7: 11_500_000n, targetHf7: 13_000_000n,
+    maxCostBps: 200n, dailyCap7: 200n, maxRepayPerAction7: 100n, cooldownLedgers: 12,
+    minUsdcBalance: 50n, reserveOnly: true,
+  };
+  assert.deepEqual(validatePolicyDraft(draft), []);
+  assert.ok(validatePolicyDraft({ ...draft, reserveOnly: false }).length);
+});
 
-  let wrotePrice = false;
-  await assert.rejects(
-    syncTestnetSimulationOracle(
-      { signerKeypair: kp, simulationOracleId: cfg.kyroos.dualOracleGuard },
-      {
-        readGuardValidate: async () => {
-          throw new Error("Error(Contract, #1105)");
-        },
-        readDecimals: async () => 7,
-        submitSetPrices: async () => {
-          wrotePrice = true;
-          return "tx-should-not-run";
-        },
-      },
-    ),
-    /#1105/,
-  );
-  assert.equal(wrotePrice, false);
+test("fetchWithTimeout aborts stalled requests and passes fast responses through", async () => {
+  const { fetchWithTimeout } = await import("../dist/index.js");
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(init.signal?.reason ?? new Error("aborted"));
+        });
+      });
+    }) as typeof fetch;
+    await assert.rejects(() => fetchWithTimeout("https://example.invalid/slow", {}, 30), /timed out/i);
 
-  const synced = await syncTestnetSimulationOracle(
-    { signerKeypair: kp, simulationOracleId: cfg.kyroos.dualOracleGuard },
-    {
-      readGuardValidate: async (assetId) =>
-        assetId === cfg.tokens.xlmSac
-          ? { p_min_14: 11_723_511_000_000n }
-          : { p_min_14: 99_979_546_482_038n },
-      readDecimals: async () => 7,
-      submitSetPrices: async (_id, xlm7, usdc7) => {
-        wrotePrice = true;
-        assert.equal(xlm7, 1_172_351n);
-        assert.equal(usdc7, 9_997_954n);
-        return "mock-tx-hash";
-      },
+    globalThis.fetch = (async () => new Response("ok", { status: 200 })) as typeof fetch;
+    const res = await fetchWithTimeout("https://example.invalid/fast", {}, 500);
+    assert.equal(await res.text(), "ok");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("submitAndPoll retries transient getTransaction errors and fails after consecutive cap", async () => {
+  const { submitAndPoll } = await import("../dist/index.js");
+  let calls = 0;
+  const mockServer = {
+    async sendTransaction() {
+      return { status: "PENDING", hash: "abc123" };
     },
+    async getTransaction() {
+      calls += 1;
+      if (calls <= 2) throw new Error("502 Bad Gateway");
+      return { status: rpc.Api.GetTransactionStatus.SUCCESS, ledger: 42 };
+    },
+  } as unknown as rpc.Server;
+
+  const ok = await submitAndPoll(mockServer, {} as never, {
+    maxAttempts: 5,
+    intervalMs: 0,
+    maxConsecutiveErrors: 3,
+  });
+  assert.equal(ok.hash, "abc123");
+  assert.equal(ok.ledger, 42);
+  assert.equal(calls, 3);
+
+  let failCalls = 0;
+  const failingServer = {
+    async sendTransaction() {
+      return { status: "PENDING", hash: "def456" };
+    },
+    async getTransaction() {
+      failCalls += 1;
+      throw new Error("RPC down");
+    },
+  } as unknown as rpc.Server;
+
+  await assert.rejects(
+    () =>
+      submitAndPoll(failingServer, {} as never, {
+        maxAttempts: 10,
+        intervalMs: 0,
+        maxConsecutiveErrors: 3,
+      }),
+    /def456.*RPC down/,
   );
-  assert.equal(wrotePrice, true);
-  assert.equal(synced.txHash, "mock-tx-hash");
+  assert.equal(failCalls, 3);
 });
