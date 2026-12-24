@@ -1,3 +1,4 @@
+import type { RefObject } from "react";
 import { ChartNoAxesCombined, SlidersHorizontal, Wallet } from "lucide-react";
 
 const steps = [Wallet, ChartNoAxesCombined, null, SlidersHorizontal];
@@ -6,7 +7,7 @@ function Dollar() {
   return <path d="M-15 -31a34 34 0 0 0 0 62M15 -31a34 34 0 0 1 0 62M12 -12C9 -24 -13 -21 -13 -10S13 -4 13 9S-10 23 -13 11M0 -26v7M0 19v7" stroke="currentColor" strokeWidth="5" strokeLinecap="round" fill="none"/>;
 }
 
-export function GuideArt({step}:{step:number}) {
+export function GuideArt({step, orbitRef}:{step:number; orbitRef?: RefObject<SVGGElement>}) {
   const Icon=steps[step];
   return <div className="ky-guide-art" aria-hidden="true">
     <svg viewBox="-300 -210 600 420" fill="none">
@@ -23,13 +24,15 @@ export function GuideArt({step}:{step:number}) {
         </radialGradient>
       </defs>
       <g stroke="url(#ky-metal)">
-        <circle r="166" opacity=".35"/><circle r="138" opacity=".6" strokeDasharray="1 6"/>
-        <circle r="180" strokeWidth="9" strokeDasharray="1 7" opacity=".45"/>
-        {Array.from({length:16},(_,i)=><ellipse key={i} rx="230" ry="83" transform={"rotate("+(i*3-40)+")"} opacity={i%5===0?.85:.22}/>)}
-        <ellipse rx="225" ry="70" transform="rotate(52)" opacity=".5"/>
-        <g fill="url(#ky-bead)">
-          <circle cx="-176" cy="86" r="18"/><circle cx="144" cy="116" r="8"/>
-          <circle cx="167" cy="-134" r="12"/><circle cx="-130" cy="-104" r="6"/>
+        <g ref={orbitRef} className="ky-guide-orbit">
+          <circle r="166" opacity=".35"/><circle r="138" opacity=".6" strokeDasharray="1 6"/>
+          <circle r="180" strokeWidth="9" strokeDasharray="1 7" opacity=".45"/>
+          {Array.from({length:16},(_,i)=><ellipse key={i} rx="230" ry="83" transform={"rotate("+(i*3-40)+")"} opacity={i%5===0?.85:.22}/>)}
+          <ellipse rx="225" ry="70" transform="rotate(52)" opacity=".5"/>
+          <g fill="url(#ky-bead)">
+            <circle cx="-176" cy="86" r="18"/><circle cx="144" cy="116" r="8"/>
+            <circle cx="167" cy="-134" r="12"/><circle cx="-130" cy="-104" r="6"/>
+          </g>
         </g>
         <g transform="rotate(-13) skewY(-3) scale(.93 1)">
           <circle cx="7" cy="5" r="98" fill="#060e25"/>

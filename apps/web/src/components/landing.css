@@ -156,3 +156,20 @@
 @media (prefers-reduced-motion:reduce) {
   .ky-home * {transition:none!important}
 }
+/* About us (#about) scroll-driven 4-step stack only */
+.ky-guide-orbit {transform-box:fill-box;transform-origin:center}
+.ky-steps-wrap {position:relative;align-self:center}
+.ky-tour-rail {display:none}
+@media (min-width:761px) and (min-height:581px) and (prefers-reduced-motion:no-preference) {
+  .ky-tour-track {position:relative;height:260vh}
+  .ky-tour-sticky {position:sticky;top:var(--bar);min-height:calc(100svh - var(--bar));align-items:center;padding-block:clamp(24px,4vh,48px)}
+  .ky-tour-sticky .ky-guide-art {min-height:clamp(340px,46vh,520px)}
+  .ky-steps-wrap {padding-left:28px}
+  .ky-tour-rail {display:block;position:absolute;left:0;top:12px;bottom:48px;width:2px;background:var(--line);border-radius:2px;overflow:hidden}
+  .ky-tour-progress {display:block;width:100%;height:100%;background:var(--glow);transform-origin:top center;transform:scaleY(.08);will-change:transform}
+  .ky-step p:not([hidden]) {animation:ky-step-in .28s cubic-bezier(.16,1,.3,1) both}
+}
+@keyframes ky-step-in {
+  from {opacity:0;transform:translate3d(0,8px,0)}
+  to {opacity:1;transform:translate3d(0,0,0)}
+}

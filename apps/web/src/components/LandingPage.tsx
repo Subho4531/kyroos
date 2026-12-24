@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { ArrowRight, ArrowUp, ArrowUpRight, ChevronDown, Globe2, Menu, Moon, Plus, Sun, X } from "lucide-react";
 import type { Locale, TranslationDict } from "@/i18n";
 import type { NavView } from "./AppSidebar";
@@ -28,6 +28,13 @@ export function LandingPage({ t, locale, onLocaleChange, theme, onToggleTheme, o
   const [menu, setMenu] = useState(false);
   const [resources, setResources] = useState(false);
   const [step, setStep] = useState(0);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const stickyRef = useRef<HTMLDivElement>(null);
+  const orbitRef = useRef<SVGGElement>(null);
+  const progressBarRef = useRef<HTMLSpanElement>(null);
+  const scrollDrivenRef = useRef(false);
+  const lastBandRef = useRef(0);
+  const stepCount = copy.guide.length;
   const header = useRef<HTMLElement>(null);
   const docsButton = useRef<HTMLButtonElement>(null);
   const hamburger = useRef<HTMLButtonElement>(null);
@@ -50,6 +57,98 @@ export function LandingPage({ t, locale, onLocaleChange, theme, onToggleTheme, o
       document.removeEventListener("keydown", escape);
     };
   }, [resources, menu]);
+
+  useLayoutEffect(() => {
+    if (typeof window === "undefined") return;
+    const track = trackRef.current;
+    const sticky = stickyRef.current;
+    if (!track || !sticky) return;
+
+    const reduceQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const desktopQuery = window.matchMedia("(min-width: 761px) and (min-height: 581px)");
+    const clamp = (v: number) => Math.min(1, Math.max(0, v));
+
+    const resetVisuals = () => {
+      if (progressBarRef.current) progressBarRef.current.style.transform = "";
+      if (orbitRef.current) orbitRef.current.style.transform = "";
+    };
+
+    let frame = 0;
+    let cur = -1;
+    let target = 0;
+
+    const apply = (p: number) => {
+      if (progressBarRef.current) {
+        progressBarRef.current.style.transform = `scaleY(${Math.max(0.08, p).toFixed(4)})`;
+      }
+      if (orbitRef.current) {
+        orbitRef.current.style.transform = `rotate(${((p - 0.5) * 28).toFixed(2)}deg)`;
+      }
+      const band = Math.min(stepCount - 1, Math.max(0, Math.floor(p * stepCount)));
+      if (band !== lastBandRef.current) {
+        lastBandRef.current = band;
+        setStep(band);
+      }
+    };
+
+    const tick = () => {
+      const d = target - cur;
+      cur = Math.abs(d) < 0.0015 ? target : cur + d * 0.22;
+      apply(cur);
+      frame = cur === target ? 0 : window.requestAnimationFrame(tick);
+    };
+
+    const measure = () => {
+      if (reduceQuery.matches || !desktopQuery.matches) {
+        scrollDrivenRef.current = false;
+        if (frame) window.cancelAnimationFrame(frame);
+        frame = 0;
+        resetVisuals();
+        return;
+      }
+      scrollDrivenRef.current = true;
+      const barH = header.current?.getBoundingClientRect().height ?? 0;
+      const rect = track.getBoundingClientRect();
+      const travel = Math.max(1, track.offsetHeight - sticky.offsetHeight);
+      target = clamp((barH - rect.top) / travel);
+      if (cur < 0) {
+        cur = target;
+        apply(cur);
+      } else if (!frame) {
+        frame = window.requestAnimationFrame(tick);
+      }
+    };
+
+    measure();
+    window.addEventListener("scroll", measure, { passive: true });
+    window.addEventListener("resize", measure);
+    reduceQuery.addEventListener("change", measure);
+    desktopQuery.addEventListener("change", measure);
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      window.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+      reduceQuery.removeEventListener("change", measure);
+      desktopQuery.removeEventListener("change", measure);
+      resetVisuals();
+    };
+  }, [stepCount]);
+
+  const handleStepSelect = (i: number) => {
+    if (!scrollDrivenRef.current || !trackRef.current || !stickyRef.current) {
+      setStep(step === i ? -1 : i);
+      return;
+    }
+    const track = trackRef.current;
+    const sticky = stickyRef.current;
+    const barH = header.current?.getBoundingClientRect().height ?? 0;
+    const trackDocTop = track.getBoundingClientRect().top + window.scrollY;
+    const travel = Math.max(1, track.offsetHeight - sticky.offsetHeight);
+    const p = (i + 0.5) / stepCount;
+    lastBandRef.current = i;
+    setStep(i);
+    window.scrollTo({ top: trackDocTop - barH + p * travel, behavior: "smooth" });
+  };
 
   const launch = () => onLaunchApp("lend");
   const nav = links[locale];
@@ -108,18 +207,25 @@ export function LandingPage({ t, locale, onLocaleChange, theme, onToggleTheme, o
             </div>
             <p className="ky-body">{copy.detail}</p>
           </div>
-          <div className="ky-tour">
-            <GuideArt step={step}/>
-            <div className="ky-steps">
-              {copy.guide.map(([title, body], i) => (
-                <div key={i} className={step === i ? "ky-step current" : "ky-step"}>
-                  <button aria-expanded={step === i} aria-controls={"detail-" + i} onClick={() => setStep(step === i ? -1 : i)}>
-                    <span>0{i+1}</span>{title}<Plus size={21}/>
-                  </button>
-                  <p hidden={step !== i} id={"detail-" + i}>{body}</p>
+          <div className="ky-tour-track" ref={trackRef}>
+            <div className="ky-tour ky-tour-sticky" ref={stickyRef}>
+              <GuideArt step={step} orbitRef={orbitRef}/>
+              <div className="ky-steps-wrap">
+                <span className="ky-tour-rail" aria-hidden="true">
+                  <span className="ky-tour-progress" ref={progressBarRef}/>
+                </span>
+                <div className="ky-steps">
+                  {copy.guide.map(([title, body], i) => (
+                    <div key={i} className={step === i ? "ky-step current" : "ky-step"}>
+                      <button aria-expanded={step === i} aria-controls={"detail-" + i} onClick={() => handleStepSelect(i)}>
+                        <span>0{i+1}</span>{title}<Plus size={21}/>
+                      </button>
+                      <p hidden={step !== i} id={"detail-" + i}>{body}</p>
+                    </div>
+                  ))}
+                  <button className="ky-text-link" onClick={()=>onLaunchApp("setup")}>{copy.setup} <ArrowRight size={18}/></button>
                 </div>
-              ))}
-              <button className="ky-text-link" onClick={()=>onLaunchApp("setup")}>{copy.setup} <ArrowRight size={18}/></button>
+              </div>
             </div>
           </div>
         </section>
